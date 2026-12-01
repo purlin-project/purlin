@@ -133,17 +133,26 @@ struct purlin::Atom<700, Cfg_> {
   requires ((cuda::std::is_base_of_v<CopyArgs, Dest> || cuda::std::is_convertible_v<const Dest&, cuda::std::byte*>)
     && (cuda::std::is_base_of_v<CopyArgs, Src> || cuda::std::is_convertible_v<const Src&, const cuda::std::byte*>))
   __device__ __forceinline__
-  static void copy(const Dest& dst, const Src& src, const size_t& bytes,
-    const Workspace& /*workspace is not needed*/) {
+  static void copy(const Dest& dst, const Src& src, const size_t& bytes, const Workspace& /*workspace is not needed*/) {
     const auto& dstArgs = asCopyArgs<cuda::std::byte*>(dst);
     const auto& srcArgs = asCopyArgs<const cuda::std::byte*>(src);
-    using Operation = fascia::CopyOperation<
+    if constexpr(requires { dst.operation; } || requires { src.operation; }) {
+      if constexpr (requires { dst.operation; }) {
+        VectorPipeline<Config>::run(bytes / GMEM_ACCESS_ALIGNMENT_BYTES, srcArgs.n, dst.operation);
+      }
+      else {
+        VectorPipeline<Config>::run(bytes / GMEM_ACCESS_ALIGNMENT_BYTES, srcArgs.n, src.operation);
+      }
+    }
+    else {
+      using Operation = fascia::CopyOperation<
       Config,
       cuda::std::remove_cvref_t<decltype(dstArgs)>,
       cuda::std::remove_cvref_t<decltype(srcArgs)>
     >;
-    const Operation operation{.dst = dstArgs, .src = srcArgs};
-    VectorPipeline<Config>::run(bytes / GMEM_ACCESS_ALIGNMENT_BYTES, srcArgs.n, operation);
+      const Operation operation{.dst = dstArgs, .src = srcArgs};
+      VectorPipeline<Config>::run(bytes / GMEM_ACCESS_ALIGNMENT_BYTES, srcArgs.n, operation);
+    }
   }
 
   template<

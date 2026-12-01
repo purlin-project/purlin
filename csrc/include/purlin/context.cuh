@@ -45,16 +45,5 @@ namespace purlin {
     int rank = 0;
     static_assert(cuda::std::is_trivially_copyable_v<cuda::fast_mod_div<int>>);
   };
-
-  struct WorkspaceMemory {
-    cuda::std::byte** stagingLR; // [2, PACKET_EPOCH_BYTES]
-    cuda::std::byte** stagingTR; // [2, stagingTRSize]
-    uint64_t** signals; // [world]
-    uint64_t** gatherSignals; // [world]
-    uint64_t** consumedSignals; // [world]
-    LRP** varLenSignals; // [2, world]
-    cuda::std::byte* mcStagingTR = nullptr;
-    cuda::std::byte* mcStagingLR = nullptr;
-  };
 }
 #endif //PURLIN_CONTEXT_CUH

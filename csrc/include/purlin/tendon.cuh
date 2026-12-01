@@ -283,7 +283,8 @@ struct purlin::Atom<800, Config_> {
   static void copy(const Dest& dst, const Src& src, const size_t& bytes, const Workspace& workspace)
     requires ((cuda::std::is_base_of_v<CopyArgs, Dest> || cuda::std::is_convertible_v<const Dest&, cuda::std::byte*>)
       && (cuda::std::is_base_of_v<CopyArgs, Src> || cuda::std::is_convertible_v<const Src&, const cuda::std::byte*>)
-      && cuda::std::is_same_v<Workspace, cuda::std::byte*>) {
+      && (cuda::std::is_same_v<Workspace, cuda::std::byte*>
+        || cuda::std::is_same_v<Workspace, cuda::std::byte* __restrict__>)) {
     const auto& dstArgs = asCopyArgs<cuda::std::byte*>(dst);
     const auto& srcArgs = asCopyArgs<const cuda::std::byte*>(src);
     using AT = AlignedType<Config::ALIGNMENT_BYTES>::type;

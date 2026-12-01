@@ -32,6 +32,16 @@ do {                                                         \
 } while (0);
 #endif
 namespace purlin {
+  struct WorkspaceMemory {
+    cuda::std::byte** stagingLR; // [2, PACKET_EPOCH_BYTES]
+    cuda::std::byte** stagingTR; // [2, stagingTRSize]
+    uint64_t** signals; // [world]
+    uint64_t** gatherSignals; // [world]
+    uint64_t** consumedSignals; // [world]
+    LRP** varLenSignals; // [2, world]
+    cuda::std::byte* mcStagingTR = nullptr;
+    cuda::std::byte* mcStagingLR = nullptr;
+  };
   __host__ __forceinline__
   auto initialize(const int& rank, const int& world, const WorkspaceMemory& w, cudaStream_t stream,
     const size_t& stagingTRSize = 256UL * 1024UL * 1024UL) {
