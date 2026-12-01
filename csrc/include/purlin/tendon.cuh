@@ -12,6 +12,7 @@
 #include "fascia.cuh"
 #include "math.cuh"
 #include "pipeline.cuh"
+#include "cuda/__iterator/transform_iterator.h"
 
 namespace purlin {
   template <typename Element>
@@ -158,7 +159,7 @@ namespace purlin::tendon {
     }
   };
 
-  template<typename Config, typename RedOp, typename Element>
+  template<typename Config, typename RedOp, typename Element, typename Src>
   struct ReducePipelineOp : PipelineOperation {
     using VE = cuda::std::conditional_t<
       (Config::ALIGNMENT_BYTES > sizeof(Element)), typename PackedElement<Element>::type, Element>;
@@ -172,7 +173,8 @@ namespace purlin::tendon {
     static constexpr int STAGE_ELEMENTS = Config::STAGE_BYTES / sizeof(Value);
     static_assert(cuda::std::is_trivially_copyable_v<Value>);
 
-    const ReduceTRArgs& redArgs;
+    const Src& sources;
+    const cuda::fast_mod_div<unsigned> sourceCount;
     Value* __restrict__ destination;
     PipelineWorkspace<Config, Value> workspace;
     Accumulator accumulators[Config::ELEMS_PER_THREAD];
@@ -180,8 +182,8 @@ namespace purlin::tendon {
     int chunkIdx;
 
     __device__ __forceinline__
-    ReducePipelineOp(const ReduceTRArgs& args, Value* dst, Value* shared) :
-      redArgs(args), destination(dst), workspace{shared}, ticker(0), chunkIdx(0) {}
+    ReducePipelineOp(Value* dst, const Src& src, int n, Value* shared) :
+      sources(src), sourceCount{static_cast<unsigned>(n)}, destination(dst), workspace{shared}, ticker(0), chunkIdx(0) {}
 
     __device__ __forceinline__
     void clearAccumulators() {
@@ -236,7 +238,7 @@ namespace purlin::tendon {
         op(accumulators[i], value);
       });
 
-      if (ticker == redArgs.world) {
+      if (ticker == static_cast<int>(sourceCount)) {
         ticker = 0;
         purlin::static_for<Config::ELEMS_PER_THREAD>([&](auto i) {
           Value result{};
@@ -255,10 +257,20 @@ namespace purlin::tendon {
   private:
     __device__ __forceinline__
     const Value* stageSource(int stage) const {
-      const auto peer = stage % redArgs.world;
-      const auto tile = static_cast<size_t>(stage / redArgs.world);
-      const auto* source = reinterpret_cast<const Value*>(redArgs.sources[peer] + redArgs.residualOffset);
-      return source + tile * Config::ELEMS_PER_THREAD * Config::THREADS + threadIdx.x;
+      const auto [tile, peer] = cuda::div(static_cast<unsigned>(stage), sourceCount);
+      const auto* source = reinterpret_cast<const Value*>(sources[peer]);
+      return source + static_cast<size_t>(tile) * STAGE_ELEMENTS + threadIdx.x;
+    }
+  };
+
+  template<typename Src>
+  struct OffsetSources {
+    const Src& sources;
+    size_t offset;
+
+    __device__ __forceinline__
+    const cuda::std::byte* operator[](int peer) const {
+      return reinterpret_cast<const cuda::std::byte*>(sources[peer]) + offset;
     }
   };
 }
@@ -310,29 +322,32 @@ struct purlin::Atom<800, Config_> {
   template<
     ReduceResult result,
     ReduceOp ro = ReduceOp::add,
-    typename RedOp = typename LoweredReduceOp<ro, NARCH>::type,
-    typename Element
+    int mathArch = NARCH,
+    typename Dst, typename Src, typename Workspace
   >
   __device__ __forceinline__
-  static void reduce(const ReduceTRArgs& redArgs, Element* __restrict__ const& typedWorkspace) {
+  static void reduce(Dst dst, Src src, size_t bytes, int n, Workspace workspace) {
     static_assert(result == ReduceResult::unicast);
-    // assert(__isShared(typedWorkspace));
-    // throughput regime
-    const auto roundedBytes = cuda::round_down(redArgs.bytesRed, Config::STAGE_BYTES);
-    const auto stagesPerPeer = static_cast<int>(roundedBytes / Config::STAGE_BYTES);
-    const auto totalStages = stagesPerPeer * redArgs.world;
-    if (totalStages < Config::PIPE_STAGES) {
-      Atom<700, Config_>::template reduce<result, ro, RedOp>(redArgs, typedWorkspace);
-      return;
+    using Element = cuda::std::remove_pointer_t<Dst>;
+    size_t pipelineBytes = cuda::round_down(bytes, Config::STAGE_BYTES);
+    const auto stagesPerPeer = static_cast<int>(pipelineBytes / Config::STAGE_BYTES);
+    const auto totalStages = stagesPerPeer * n;
+    if (totalStages >= Config::PIPE_STAGES) {
+      using RedOp = typename LoweredReduceOp<ro, mathArch>::type;
+      using Operation = tendon::ReducePipelineOp<Config, RedOp, Element, Src>;
+      using Value = typename Operation::Value;
+      void* shared = workspace;
+      Operation operation{reinterpret_cast<Value*>(dst), src, n, static_cast<Value*>(shared)};
+      operation.clearAccumulators();
+      Pipeline<Config>::run(totalStages, operation);
+    } else {
+      pipelineBytes = 0;
     }
-    using Operation = tendon::ReducePipelineOp<Config, RedOp, Element>;
-    using Value = typename Operation::Value;
-    Operation operation{redArgs, reinterpret_cast<Value*>(redArgs.dst), reinterpret_cast<Value*>(typedWorkspace)};
-    operation.clearAccumulators();
-    Pipeline<Config>::run(totalStages, operation);
 
-    if (redArgs.bytesRed > roundedBytes) {
-      Atom<700, Config_>::template reduce<result, ro, RedOp>(redArgs.withOffset(roundedBytes), typedWorkspace);
+    if (bytes > pipelineBytes) {
+      Atom<700, Config_>::template reduce<result, ro, mathArch>(
+        dst + pipelineBytes / sizeof(Element),
+        tendon::OffsetSources{src, pipelineBytes}, bytes - pipelineBytes, n, workspace);
     }
   }
 };

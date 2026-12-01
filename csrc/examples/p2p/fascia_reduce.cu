@@ -40,11 +40,8 @@ __global__ void reduceKernel(const __grid_constant__ Args args) {
     sources[threadIdx.x] = args.src + threadIdx.x * args.bytesPerBuffer + offset;
   }
   __syncthreads();
-  const purlin::ReduceTRArgs reduceArgs{
-    .sources = sources, .dst = args.dst + offset, .bytesRed = bytes,
-    .world = cuda::fast_mod_div<int, true>{sourceCount}};
-  Element* workspace = nullptr;
-  Fascia::reduce<purlin::ReduceResult::unicast>(reduceArgs, workspace);
+  Fascia::reduce<purlin::ReduceResult::unicast>(
+    reinterpret_cast<Element*>(args.dst + offset), sources, bytes, sourceCount, nullptr);
 }
 
 void benchmark(const bench::KernelOptions& options, cudaStream_t stream) {

@@ -265,25 +265,6 @@ namespace purlin {
       *dst = v;
     }
   }
-  struct ReduceTRArgs {
-    cuda::std::byte** const sources;
-    cuda::std::byte* const mcSource = nullptr;
-    cuda::std::byte* const dst;
-    const size_t bytesRed;
-    const size_t residualOffset = 0;
-    const cuda::fast_mod_div<int, true> world;
-
-    __device__ __forceinline__
-    ReduceTRArgs withOffset(const size_t offset) const {
-      return {.sources = sources,
-        .mcSource = mcSource,
-        .dst = dst + offset,
-        .bytesRed = bytesRed - offset,
-        .residualOffset = residualOffset + offset,
-        .world = world};
-    }
-  };
-
   template<typename T>
   using ReduceAccumType = cuda::std::common_type_t<float, T>;
 

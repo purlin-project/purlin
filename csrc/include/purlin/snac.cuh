@@ -953,16 +953,31 @@ namespace purlin {
       constexpr auto multimem = Topology::MEMTYPE == MemType::multimem;
       constexpr auto reduceResult = multimem && seam == Seam::head
                                       ? ReduceResult::multicast : ReduceResult::unicast;
+      constexpr auto chunked = TPolicy::COLLECTIVE_TYPE == CollectiveType::chunked;
       constexpr auto cyclic = Topology::CYCLIC;
+      constexpr auto CHUNK_SIZE = TPolicy::CHUNK_SIZE;
       constexpr auto alignmentBytes = PurlinAtom::GMEM_ACCESS_ALIGNMENT_BYTES;
-      if constexpr (TPolicy::COLLECTIVE_TYPE == CollectiveType::nonChunked) {
-        const auto [bytesRed, redStartOffset] = partition<alignmentBytes>(bytes, reduceBlocks, reduceBIdx);
-        auto *__restrict__ workspace = reinterpret_cast<cuda::std::byte *>(typedWorkspace);
-        auto *__restrict__ staging = reinterpret_cast<cuda::std::byte **>(
-          workspace + PurlinAtom::RED_PIPELINE_SMEM_BYTES);
-        auto *__restrict__ gatherSignals = reinterpret_cast<uint64_t **>(staging + MAX_RANKS_PER_DOMAIN);
-        static_assert(
-          sizeof(cuda::std::byte **) == sizeof(uint64_t **) && alignof(cuda::std::byte **) == alignof(uint64_t **));
+      const auto [bytesRed, redStartOffset] =
+        partition<alignmentBytes>(chunked ? CHUNK_SIZE : bytes, reduceBlocks, reduceBIdx);
+      auto* workspace = reinterpret_cast<cuda::std::byte*>(typedWorkspace);
+      auto* tables = reinterpret_cast<cuda::std::byte**>(workspace + PurlinAtom::RED_PIPELINE_SMEM_BYTES);
+      auto* gatherSignals = reinterpret_cast<uint64_t**>(tables + MAX_RANKS_PER_DOMAIN);
+      auto* staging = chunked ? reinterpret_cast<cuda::std::byte**>(gatherSignals + MAX_RANKS_PER_DOMAIN) : tables;
+      static_assert(
+        sizeof(cuda::std::byte **) == sizeof(uint64_t **) && alignof(cuda::std::byte **) == alignof(uint64_t **));
+      const int slots = cyclic ? static_cast<int>(ctx.cyclicSlots) : 0;
+      cuda::std::conditional_t<multimem, cuda::std::byte*, cuda::std::byte**> srcBase;
+      auto* dstBase = dst;
+      if constexpr (multimem) {
+        const auto rankBytes = cyclic ? static_cast<size_t>(slots) * CHUNK_SIZE : bytes;
+        srcBase = ctx.mcStagingTR + (stagingPrefix + rankBytes * ctx.rank);
+        if constexpr (reduceResult == ReduceResult::multicast) {
+          dstBase = srcBase;
+        }
+      } else {
+        srcBase = staging;
+      }
+      if constexpr (!chunked) {
         for (int peer = static_cast<int>(threadIdx.x); peer < ctx.world; peer += PurlinAtom::THREADS) {
           if constexpr (!multimem) {
             const auto offset = stagingPrefix + redStartOffset;
@@ -971,19 +986,13 @@ namespace purlin {
           }
           gatherSignals[peer] = ctx.gatherSignals[peer] + ctx.rank;
         }
-        cuda::std::byte *__restrict__ dstP = dst + redStartOffset;
-        const ReduceTRArgs redArgs{
-          .sources = staging,
-          .mcSource = multimem ? ctx.mcStagingTR + (stagingPrefix + redStartOffset + bytes * ctx.rank) : nullptr,
-          .dst = dstP,
-          .bytesRed = bytesRed,
-          .world = ctx.world,
-        };
         const auto warpId = threadIdx.x / WARP_SIZE;
         const auto laneId = cuda::ptx::get_sreg_laneid();
-        waitPeerArrivals<PurlinAtom>(ctx.signals[ctx.rank], redArgs.world, nextEpoch);
+        waitPeerArrivals<PurlinAtom>(ctx.signals[ctx.rank], ctx.world, nextEpoch);
         __syncthreads();
-        PurlinAtom::template reduce<reduceResult, ro>(redArgs, typedWorkspace);
+        auto* dstP = reinterpret_cast<Element*>(dstBase + redStartOffset);
+        auto* src = srcBase + (multimem ? redStartOffset : 0);
+        PurlinAtom::template reduce<reduceResult, ro>(dstP, src, bytesRed, ctx.world, typedWorkspace);
         if constexpr (seam == Seam::head) {
           __syncthreads();
           if (warpId == 0) {
@@ -995,18 +1004,10 @@ namespace purlin {
         markEpoch(ctx, bIdx, nextEpoch);
       }
       else {
-        constexpr auto CHUNK_SIZE = TPolicy::CHUNK_SIZE;
         const auto chunks = static_cast<int>(bytes / CHUNK_SIZE);
         const auto cutoff = CHUNK_SIZE * chunks;
-        const auto [bytesRed, redStartOffset] = partition<CHUNK_SIZE, alignmentBytes>(reduceBlocks, reduceBIdx);
-        auto *__restrict__ workspace = reinterpret_cast<cuda::std::byte *>(typedWorkspace);
-        auto *__restrict__ signals = reinterpret_cast<uint64_t **>(workspace + PurlinAtom::RED_PIPELINE_SMEM_BYTES);
-        auto *__restrict__ gatherSignals = signals + MAX_RANKS_PER_DOMAIN;
-        static_assert(
-          sizeof(cuda::std::byte **) == sizeof(uint64_t **) && alignof(cuda::std::byte **) == alignof(uint64_t **));
-        auto *__restrict__ staging = reinterpret_cast<cuda::std::byte **>(gatherSignals + MAX_RANKS_PER_DOMAIN);
+        auto* signals = reinterpret_cast<uint64_t**>(tables);
         auto *__restrict__ consumed = reinterpret_cast<uint64_t **>(staging + MAX_RANKS_PER_DOMAIN);
-        const int slots = cyclic ? static_cast<int>(ctx.cyclicSlots) : 0;
         for (int peer = static_cast<int>(threadIdx.x); peer < ctx.world; peer += PurlinAtom::THREADS) {
           signals[peer] = ctx.signals[ctx.rank] + peer;
           gatherSignals[peer] = ctx.gatherSignals[peer] + ctx.rank;
@@ -1025,11 +1026,7 @@ namespace purlin {
         }
         __syncthreads();
         auto flag = epoch;
-        const auto mcRegionOffset = cyclic ? static_cast<size_t>(slots) * CHUNK_SIZE * static_cast<size_t>(ctx.rank)
-        : bytes * ctx.rank;
-        auto *__restrict__ mcPtr = multimem ? ctx.mcStagingTR + (stagingPrefix + redStartOffset + mcRegionOffset)
-        : nullptr;
-        cuda::std::byte *__restrict__ dstP = dst + redStartOffset;
+        auto* dstP = dstBase + redStartOffset;
         const auto warpId = threadIdx.x / WARP_SIZE;
         const auto laneId = cuda::ptx::get_sreg_laneid();
         const auto tidS1 = (((warpId + (PurlinAtom::WARPS - 1)) % PurlinAtom::WARPS) * WARP_SIZE) + laneId;
@@ -1050,36 +1047,21 @@ namespace purlin {
         };
         for (int chunk = 0; chunk < chunks; ++chunk) {
           flag++;
-          auto counterIdx = chunk;
-          if constexpr (cyclic) {
-            const int slot = chunk % ctx.cyclicSlots;
-            counterIdx = slot;
-            if constexpr (seam == Seam::head) {
-              dstP = dst + (static_cast<size_t>(slot) * CHUNK_SIZE + redStartOffset);
-            }
+          const int counterIdx = cyclic ? chunk % ctx.cyclicSlots : chunk;
+          if constexpr (cyclic && seam == Seam::head) {
+            dstP = dstBase + (counterIdx * CHUNK_SIZE + redStartOffset);
           }
-          const ReduceTRArgs redArgs{
-            .sources = staging,
-            .mcSource = mcPtr,
-            .dst = dstP,
-            .bytesRed = bytesRed,
-            .world = ctx.world,
-          };
-          waitPointerList<PurlinAtom>(signals, redArgs.world, flag, tidS2);
+          auto* src = srcBase + (multimem ? counterIdx * CHUNK_SIZE + redStartOffset : 0);
+          waitPointerList<PurlinAtom>(signals, ctx.world, flag, tidS2);
           __syncthreads();
-          PurlinAtom::template reduce<reduceResult, ro>(redArgs, typedWorkspace);
+          PurlinAtom::template reduce<reduceResult, ro>(
+            reinterpret_cast<Element*>(dstP), src, bytesRed, ctx.world, typedWorkspace);
           __syncthreads();
           publish(flag, counterIdx);
-          dstP += CHUNK_SIZE;
-          if constexpr (multimem) {
-            if constexpr (cyclic) {
-              const int nextSlot = (chunk + 1) % ctx.cyclicSlots;
-              mcPtr += nextSlot == 0 ? -static_cast<ptrdiff_t>((static_cast<size_t>(slots) - 1) * CHUNK_SIZE)
-              : static_cast<ptrdiff_t>(CHUNK_SIZE);
-            } else {
-              mcPtr += CHUNK_SIZE;
-            }
-          } else {
+          if constexpr (!(cyclic && seam == Seam::head)) {
+            dstP += CHUNK_SIZE;
+          }
+          if constexpr (!multimem) {
             for (int i = static_cast<int>(tidS1); i < ctx.world; i += PurlinAtom::THREADS) {
               if constexpr (cyclic) {
                 const int nextSlot = (chunk + 1) % ctx.cyclicSlots;
@@ -1095,11 +1077,10 @@ namespace purlin {
           flag++;
           const auto residue = bytes - cutoff;
           const auto [bytesRedLeft, redStartOffsetLeft] = partition<alignmentBytes>(residue, reduceBlocks, reduceBIdx);
-          dstP = dst + (CHUNK_SIZE * chunks + redStartOffsetLeft);
-          auto counterIdx = chunks;
-          if constexpr (cyclic) {
-            counterIdx = chunks % ctx.cyclicSlots;
-          }
+          const int counterIdx = cyclic ? chunks % ctx.cyclicSlots : chunks;
+          const int dstChunk = seam == Seam::head ? counterIdx : chunks;
+          dstP = dstBase + (dstChunk * CHUNK_SIZE + redStartOffsetLeft);
+          auto* src = srcBase + (multimem ? counterIdx * CHUNK_SIZE + redStartOffsetLeft : 0);
           if constexpr (!multimem) {
             for (int i = static_cast<int>(threadIdx.x); i < ctx.world; i += PurlinAtom::THREADS) {
               if constexpr (cyclic) {
@@ -1110,19 +1091,10 @@ namespace purlin {
               }
             }
           }
-          if constexpr (cyclic && seam == Seam::head) {
-            dstP = dst + (static_cast<size_t>(counterIdx) * CHUNK_SIZE + redStartOffsetLeft);
-          }
-          const ReduceTRArgs redArgs{
-            .sources = staging,
-            .mcSource = multimem ? (mcPtr - redStartOffset) + redStartOffsetLeft : nullptr,
-            .dst = dstP,
-            .bytesRed = bytesRedLeft,
-            .world = ctx.world,
-          };
-          waitPointerList<PurlinAtom>(signals, redArgs.world, flag);
+          waitPointerList<PurlinAtom>(signals, ctx.world, flag);
           __syncthreads();
-          PurlinAtom::template reduce<reduceResult, ro>(redArgs, typedWorkspace);
+          PurlinAtom::template reduce<reduceResult, ro>(
+            reinterpret_cast<Element*>(dstP), src, bytesRedLeft, ctx.world, typedWorkspace);
           __syncthreads();
           publish(flag, counterIdx);
         }
@@ -1131,6 +1103,29 @@ namespace purlin {
         markEpoch(ctx, bIdx, chunkedEpoch);
       }
     }
+  };
+
+  struct LRArgs {
+    const cuda::std::byte* const src;
+    cuda::std::byte** const staging;
+    cuda::std::byte* const localStaging; // This rank's entry in staging.
+    cuda::std::byte* const dst;
+    cuda::std::byte* const mcStaging = nullptr;
+    const uint64_t flag;
+    const size_t bufferStride;
+    const size_t stagingOffset = 0;
+    const size_t bytes;
+    const size_t maxBytes;
+    const size_t* const inSizes = nullptr;
+    const size_t* const sizes = nullptr;
+    const size_t* const inOffsets = nullptr;
+    const size_t* const offsets = nullptr;
+    const int blocks;
+    const int tIdx;
+    const cuda::fast_mod_div<int, true> world;
+    const int rank;
+    const int bIdx;
+    const int isInPlace;
   };
 
   // Latency mode stages data and notifies its peer in one 16-byte packet store.
@@ -1154,28 +1149,6 @@ namespace purlin {
         inputLayout == DataLayout::packedV || inputLayout == DataLayout::scatteredV;
     static_assert(COLLECTIVE_STATE_BYTES >= lrStateBytes<PurlinAtom>(),
       "the collective state region must hold the latency protocol's per-peer arrays and scan scratch");
-    struct LRArgs {
-      const cuda::std::byte* const src;
-      cuda::std::byte** const staging;
-      cuda::std::byte* const localStaging; // This rank's entry in staging.
-      cuda::std::byte* const dst;
-      cuda::std::byte* const mcStaging = nullptr;
-      const uint64_t flag;
-      const size_t bufferStride;
-      const size_t stagingOffset = 0;
-      const size_t bytes;
-      const size_t maxBytes;
-      const size_t* const inSizes = nullptr;
-      const size_t* const sizes = nullptr;
-      const size_t* const inOffsets = nullptr;
-      const size_t* const offsets = nullptr;
-      const int blocks;
-      const int tIdx;
-      const cuda::fast_mod_div<int, true> world;
-      const int rank;
-      const int bIdx;
-      const int isInPlace;
-    };
 
     __device__ __forceinline__
     static void initPeers(int world, const auto& initPeer) {

@@ -113,42 +113,36 @@ namespace purlin::ligament {
   template<typename Config, typename Element, ReduceResult result,
     ReduceOp ro = ReduceOp::add>
   __device__ __forceinline__
-  static void multimemReduce(const ReduceTRArgs& redArgs,
+  static void multimemReduce(Element* dst, const cuda::std::byte* mcSrc, size_t bytes,
     const int& tid = static_cast<int>(threadIdx.x)) {
     constexpr size_t accessBytes = Config::ALIGNMENT_BYTES;
     static_assert(accessBytes == 16, "multimem is implemented only for 16-byte accesses currently");
     constexpr int threads = Config::THREADS;
     constexpr int depth = Config::MM_DEPTH;
-    auto* __restrict__ const mcBase = redArgs.mcSource + redArgs.residualOffset;
-    auto* __restrict__ const vDst = reinterpret_cast<uint4*>(redArgs.dst);
-    const auto accesses = redArgs.bytesRed / accessBytes;
+    const auto store = [&](size_t index, const uint4& value) {
+      if constexpr (result == ReduceResult::multicast) {
+        MultimemStore<Element>::store(reinterpret_cast<cuda::std::byte*>(dst) + index * accessBytes, value);
+      } else {
+        reinterpret_cast<uint4*>(dst)[index] = value;
+      }
+    };
+    const auto accesses = bytes / accessBytes;
     const auto trips = accesses / (threads * depth);
     for (size_t i = 0; i < trips; ++i) {
       const auto tripBase = (i * depth) * threads + tid;
       uint4 values[depth];
       purlin::static_for<depth>([&](auto j) {
         values[j] = MultimemLdReduce<Element, ro>::loadReduce(
-          mcBase + (tripBase + j * threads) * accessBytes);
+          mcSrc + (tripBase + j * threads) * accessBytes);
       });
       purlin::static_for<depth>([&](auto j) {
-        if constexpr (result == ReduceResult::multicast) {
-          MultimemStore<Element>::store(
-            mcBase + (tripBase + j * threads) * accessBytes, values[j]);
-        }
-        else {
-          vDst[tripBase + j * threads] = values[j];
-        }
+        store(tripBase + j * threads, values[j]);
       });
     }
     const auto cutoff = trips * threads * depth;
     for (size_t idx = cutoff + tid; idx < accesses; idx += threads) {
-      const auto value = MultimemLdReduce<Element, ro>::loadReduce(mcBase + idx * accessBytes);
-      if constexpr (result == ReduceResult::multicast) {
-        MultimemStore<Element>::store(mcBase + idx * accessBytes, value);
-      }
-      else {
-        vDst[idx] = value;
-      }
+      const auto value = MultimemLdReduce<Element, ro>::loadReduce(mcSrc + idx * accessBytes);
+      store(idx, value);
     }
   }
 
@@ -337,17 +331,18 @@ struct purlin::Atom<900, Config_> {
   template<
     ReduceResult result,
     ReduceOp ro = ReduceOp::add,
-    typename RedOp = typename LoweredReduceOp<ro, NARCH>::type,
-    typename Element
+    int mathArch = NARCH,
+    typename Dst, typename Src, typename Workspace
   >
   __device__ __forceinline__
-  static void reduce(const ReduceTRArgs& redArgs, Element* __restrict__ const& typedWorkspace) {
+  static void reduce(Dst dst, Src src, size_t bytes, int n, Workspace workspace) {
     if constexpr (BaseConfig::MEMTYPE == MemType::multimem) {
+      using Element = cuda::std::remove_pointer_t<Dst>;
       static_assert(multimemReducible<NARCH, Element, ro>());
-      ligament::multimemReduce<BaseConfig, Element, result, ro>(redArgs);
+      ligament::multimemReduce<BaseConfig, Element, result, ro>(dst, src, bytes);
     }
     else {
-      BaseAtom::template reduce<ReduceResult::unicast, ro, RedOp>(redArgs, typedWorkspace);
+      BaseAtom::template reduce<ReduceResult::unicast, ro, mathArch>(dst, src, bytes, n, workspace);
     }
   }
 };

@@ -41,7 +41,7 @@ namespace purlin::fascia {
     void finishGroup(const State&, size_t) const {}
   };
 
-  template<typename Config, typename RedOp, typename Element>
+  template<typename Config, typename RedOp, typename Element, typename Src>
   struct ReduceOperation : VectorPipelineOp {
     using VE = cuda::std::conditional_t<
       (Config::GMEM_ACCESS_ALIGNMENT_BYTES > sizeof(Element)), typename PackedElement<Element>::type, Element>;
@@ -57,7 +57,8 @@ namespace purlin::fascia {
     template<int Vectors>
     using State = AlignedArray<Accumulator, Vectors, alignof(Accumulator)>;
 
-    const ReduceTRArgs& args;
+    Element* dst;
+    const Src& src;
     const RedOp reduceOp{};
 
     template<int Vectors>
@@ -80,8 +81,7 @@ namespace purlin::fascia {
       Value rawValues[BatchSize];
       Accumulator values[BatchSize];
       purlin::static_for<BatchSize>([&](auto p) {
-        const auto* __restrict__ source = reinterpret_cast<const Value*>(
-          args.sources[firstSource + p] + args.residualOffset);
+        const auto* __restrict__ source = reinterpret_cast<const Value*>(src[firstSource + p]);
         rawValues[p] = source[index];
       });
       purlin::static_for<BatchSize>([&](auto p) {
@@ -99,7 +99,7 @@ namespace purlin::fascia {
     __device__ __forceinline__
     void finishGroup(const State<Vectors>& accumulators, size_t firstVector) const {
       constexpr Converter<VERaw, AccumType> storeConv{};
-      auto* __restrict__ destination = reinterpret_cast<Value*>(args.dst);
+      auto* __restrict__ destination = reinterpret_cast<Value*>(dst);
       purlin::static_for<Vectors>([&](auto slot) {
         Value result{};
         purlin::static_for<vectorWidth>([&](auto lane) {
@@ -158,14 +158,16 @@ struct purlin::Atom<700, Cfg_> {
   template<
     ReduceResult result,
     ReduceOp ro = ReduceOp::add,
-    typename RedOp = LoweredReduceOp<ro, NARCH>::type,
-    typename Element
+    int mathArch = NARCH,
+    typename Dst, typename Src, typename Workspace
   >
   __device__ __forceinline__
-  static void reduce(const ReduceTRArgs& redArgs, Element* __restrict__ const&) {
+  static void reduce(Dst dst, Src src, size_t bytes, int n, Workspace) {
     static_assert(result == ReduceResult::unicast);
-    const fascia::ReduceOperation<Config, RedOp, Element> operation{.args = redArgs};
-    VectorPipeline<Config>::run(redArgs.bytesRed / GMEM_ACCESS_ALIGNMENT_BYTES, redArgs.world, operation);
+    using RedOp = typename LoweredReduceOp<ro, mathArch>::type;
+    using Element = cuda::std::remove_pointer_t<Dst>;
+    const fascia::ReduceOperation<Config, RedOp, Element, Src> operation{.dst = dst, .src = src};
+    VectorPipeline<Config>::run(bytes / GMEM_ACCESS_ALIGNMENT_BYTES, n, operation);
   }
 };
 #endif //PURLIN_FASCIA_CUH

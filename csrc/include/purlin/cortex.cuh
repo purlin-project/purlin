@@ -45,15 +45,16 @@ struct purlin::Atom<1000, Config_> {
   }
 
   template<ReduceResult result, ReduceOp ro = ReduceOp::add,
-    typename RedOp = typename LoweredReduceOp<ro, NARCH>::type, typename Element>
+    typename Dst, typename Src, typename Workspace>
   __device__ __forceinline__
-  static void reduce(const ReduceTRArgs& redArgs, Element* __restrict__ const& typedWorkspace) {
+  static void reduce(Dst dst, Src src, size_t bytes, int n, Workspace workspace) {
     if constexpr (BaseConfig::MEMTYPE == MemType::multimem) {
+      using Element = cuda::std::remove_pointer_t<Dst>;
       static_assert(multimemReducible<NARCH, Element, ro>());
-      ligament::multimemReduce<BaseConfig, Element, result, ro>(redArgs);
+      ligament::multimemReduce<BaseConfig, Element, result, ro>(dst, src, bytes);
     }
     else {
-      BaseAtom::template reduce<ReduceResult::unicast, ro, RedOp>(redArgs, typedWorkspace);
+      BaseAtom::template reduce<ReduceResult::unicast, ro, NARCH>(dst, src, bytes, n, workspace);
     }
   }
 };
