@@ -1157,21 +1157,15 @@ namespace purlin {
       if constexpr (VARLEN_ARRIVAL) {
         postVarlenSignal<PurlinAtom>(ctx, epochState.senseBit, epochState.nextEpoch, args.bIdx);
       }
-      runPackets<Element>(args, ctx);
+      const auto packetArgs = makePacketArgs(args, ctx);
+      stage(packetArgs);
+      consume<Element>(packetArgs);
+      __syncthreads();
+      markEpoch(ctx, packetArgs.bIdx, packetArgs.flag);
+      markUnusedEpochs<PurlinAtom>(ctx, args.blocks, args.blocks, packetArgs.flag, packetArgs.tIdx);
       if constexpr (VARLEN_ARRIVAL) {
         awaitVarlenSignal<PurlinAtom>(ctx, epochState.senseBit, epochState.nextEpoch, args.bIdx);
       }
-    }
-
-    template<typename Element = void, typename BT>
-    __device__ __forceinline__
-    static void runPackets(const SnacArgs<BT> &args, const Context &ctx) {
-      const auto packets = makePacketArgs(args, ctx);
-      stage(packets);
-      consume<Element>(packets);
-      __syncthreads();
-      markEpoch(ctx, packets.bIdx, packets.flag);
-      markUnusedEpochs<PurlinAtom>(ctx, args.blocks, args.blocks, packets.flag, packets.tIdx);
     }
 
     __device__ __forceinline__
