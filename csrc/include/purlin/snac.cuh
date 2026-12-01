@@ -1150,6 +1150,219 @@ namespace purlin {
     static_assert(COLLECTIVE_STATE_BYTES >= lrStateBytes<PurlinAtom>(),
       "the collective state region must hold the latency protocol's per-peer arrays and scan scratch");
 
+    template<typename Element = void, typename BT = int>
+    __device__ __forceinline__
+    static void run(const SnacArgs<BT> &args, const Context &ctx) {
+      const auto epochState = makeEpochState(ctx, args.bIdx);
+      if constexpr (VARLEN_ARRIVAL) {
+        postVarlenSignal<PurlinAtom>(ctx, epochState.senseBit, epochState.nextEpoch, args.bIdx);
+      }
+      runPackets<Element>(args, ctx);
+      if constexpr (VARLEN_ARRIVAL) {
+        awaitVarlenSignal<PurlinAtom>(ctx, epochState.senseBit, epochState.nextEpoch, args.bIdx);
+      }
+    }
+
+    template<typename Element = void, typename BT>
+    __device__ __forceinline__
+    static void runPackets(const SnacArgs<BT> &args, const Context &ctx) {
+      const auto packets = makePacketArgs(args, ctx);
+      stage(packets);
+      consume<Element>(packets);
+      __syncthreads();
+      markEpoch(ctx, packets.bIdx, packets.flag);
+      markUnusedEpochs<PurlinAtom>(ctx, args.blocks, args.blocks, packets.flag, packets.tIdx);
+    }
+
+    __device__ __forceinline__
+    static void stage(const LRArgs& args) {
+      if constexpr (seam == Seam::head) {
+        stagePartitioned(args);
+      } else if constexpr (op == ConsumeOp::reduce && inputLayout == DataLayout::packed) {
+        stageFullBuffer(args);
+      } else {
+        using Stage = PacketStage<inputLayout>;
+
+        constexpr bool transposedV = outputLayout == DataLayout::transposedV;
+        const typename Stage::Source src{
+          .words = reinterpret_cast<const LRP::RT*>(args.src),
+          .shardWords = args.bytes / wordBytes,
+          .sizes = transposedV ? args.inSizes : args.sizes,
+          .offsets = transposedV ? args.inOffsets : args.offsets,
+          .n = static_cast<int>(args.world),
+        };
+        PacketDestination<Stage> dst{.operation = {.src = src, .windows = args.staging,
+                                                   .rank = args.rank, .epoch = args.flag}};
+        const size_t words = inputLayout == DataLayout::scatteredV && !transposedV
+          ? args.maxBytes / wordBytes : src.shardWords;
+        forPacketTiles(args, words, [&](size_t first, size_t bytes) {
+          dst.operation.firstWord = first;
+          PacketAtom<>::copy(dst, src, bytes, nullptr);
+        });
+      }
+    }
+
+    template<typename Element = void>
+    __device__ __forceinline__
+    static void consume(const LRArgs& args) {
+      if constexpr (seam == Seam::head) {
+        reducePartitioned<Element>(args);
+      } else if constexpr (seam == Seam::tail && !cuda::std::is_void_v<Element>) {
+        gatherPartitioned<Element>(args);
+      } else if constexpr (op == ConsumeOp::reduce && inputLayout == DataLayout::packed) {
+        consumeFullBuffer<Element>(args);
+      } else {
+        size_t localOffset = 0;
+        if constexpr (inputLayout == DataLayout::scattered) {
+          localOffset = args.rank * args.bytes;
+        } else if constexpr (inputLayout == DataLayout::scatteredV) {
+          localOffset = (outputLayout == DataLayout::transposedV ? args.inOffsets : args.offsets)[args.rank];
+        }
+        const int world = args.world;
+        PacketSource src{.args = args, .localShard = reinterpret_cast<const Word*>(args.src + localOffset),
+                         .n = op == ConsumeOp::copy ? world - 1 : world};
+        const PacketDestination<PacketCopy> dst{.operation = {.src = src}};
+        constexpr bool variableCopy = op == ConsumeOp::copy &&
+          (inputLayout == DataLayout::packedV || inputLayout == DataLayout::scatteredV);
+        const size_t words = (variableCopy ? args.maxBytes : args.bytes) / wordBytes;
+        forPacketTiles(args, words, [&](size_t first, size_t bytes) {
+          src.firstWord = first;
+          if constexpr (op == ConsumeOp::copy) {
+            PacketAtom<1>::copy(dst, src, bytes, nullptr);
+          } else {
+            auto* tileDst = reinterpret_cast<Element*>(args.dst + first * wordBytes);
+            PacketAtom<>::template reduce<ReduceResult::unicast, ro, PurlinAtom::NARCH>(
+              tileDst, src, bytes, src.n, nullptr);
+          }
+        });
+      }
+    }
+
+    using Word = LRP::RT;
+    static constexpr int wordBytes = sizeof(Word);
+    template<int worldUnroll = Config::WORLD_UNROLL>
+    using PacketAtom = Atom<700, Configuration<Config::THREADS, wordBytes, UNUSED, UNUSED,
+      Config::UNROLL_FACTOR, worldUnroll, wordBytes>>;
+
+    template<DataLayout inputLayoutPacket>
+    struct PacketStage : VectorPipelineOp {
+      struct Source : CopyArgs {
+        const Word* words;
+        size_t shardWords;
+        const size_t* sizes;
+        const size_t* offsets;
+        int n;
+      };
+
+      const Source& src;
+      cuda::std::byte* const* windows;
+      int rank;
+      uint64_t epoch;
+      size_t firstWord = 0;
+
+      static constexpr bool packed = inputLayoutPacket == DataLayout::packed || inputLayoutPacket == DataLayout::packedV;
+
+      template<int Vectors>
+      __device__ __forceinline__
+      Word beginGroup() const {
+        if constexpr (packed) return src.words[firstWord + threadIdx.x];
+        else return {};
+      }
+
+      template<int BatchSize>
+      __device__ __forceinline__
+      void consume(const Word& broadcastWord, int, size_t localIndex, int firstPeer) const {
+        const size_t index = firstWord + localIndex;
+        Word values[BatchSize];
+        LRP* packets[BatchSize];
+        purlin::static_for<BatchSize>([&](auto p) {
+          const int peer = firstPeer + p;
+          packets[p] = reinterpret_cast<LRP*>(windows[peer]);
+          if constexpr (packed) {
+            values[p] = broadcastWord;
+          } else if constexpr (inputLayoutPacket == DataLayout::scattered) {
+            values[p] = src.words[peer * src.shardWords + index];
+          } else {
+            static_assert(inputLayoutPacket == DataLayout::scatteredV);
+            values[p] = index < src.sizes[peer] / sizeof(Word)
+              ? src.words[src.offsets[peer] / sizeof(Word) + index] : 0;
+          }
+        });
+        purlin::static_for<BatchSize>([&](auto p) {
+          if (firstPeer + p != rank) packets[p][index].write(values[p], epoch);
+        });
+      }
+
+      template<int Vectors>
+      __device__ __forceinline__
+      void finishGroup(const Word&, size_t) const {}
+    };
+
+    struct PacketSource : CopyArgs {
+      const LRArgs& args;
+      const Word* localShard;
+      int n;
+      size_t firstWord = 0;
+
+      __device__ __forceinline__
+      Word load(int peer, size_t index) const {
+        const size_t word = firstWord + index;
+        if (peer == args.rank) return localShard[word];
+        return loadRemote(peer, word);
+      }
+
+      __device__ __forceinline__
+      Word loadRemote(int peer, size_t word) const {
+        const auto* packets = reinterpret_cast<const LRP*>(args.localStaging + peer * args.bufferStride);
+        return packets[word].read(args.flag);
+      }
+    };
+
+    struct PacketCopy : VectorPipelineOp {
+      const PacketSource& src;
+      struct State {};
+
+      template<bool local>
+      __device__ __forceinline__
+      void copyWord(int peer, size_t index) const {
+        const auto& args = src.args;
+        const size_t word = src.firstWord + index;
+        size_t offset;
+        if constexpr (inputLayout == DataLayout::packedV || inputLayout == DataLayout::scatteredV) {
+          if (word >= args.sizes[peer] / wordBytes) return;
+          offset = args.offsets[peer] / wordBytes;
+        } else {
+          offset = peer * (args.bytes / wordBytes);
+        }
+        auto* dst = reinterpret_cast<Word*>(args.dst);
+        dst[offset + word] = local ? src.localShard[word] : src.loadRemote(peer, word);
+      }
+
+      template<int>
+      __device__ __forceinline__
+      State beginGroup() const {
+        if (!src.args.isInPlace) copyWord<true>(src.args.rank, threadIdx.x);
+        return {};
+      }
+
+      template<int BatchSize>
+      __device__ __forceinline__
+      void consume(const State&, int, size_t index, int firstPeer) const {
+        const int world = src.args.world;
+        purlin::static_for<BatchSize>([&](auto p) {
+          const int peer = src.args.rank + 1 + firstPeer + p;
+          copyWord<false>(peer < world ? peer : peer - world, index);
+        });
+      }
+
+      template<int>
+      __device__ __forceinline__
+      void finishGroup(const State&, size_t) const {}
+    };
+
+    template<typename Operation>
+    struct PacketDestination : CopyArgs { Operation operation; };
+
     __device__ __forceinline__
     static void initPeers(int world, const auto& initPeer) {
       const int tid = static_cast<int>(threadIdx.x);
@@ -1251,201 +1464,18 @@ namespace purlin {
       };
     }
 
-    template<DataLayout inputLayoutPacket>
-    struct PacketStage : VectorPipelineOp {
-      using Word = LRP::RT;
-
-      struct Source : CopyArgs {
-        const Word* words;
-        size_t shardWords;
-        const size_t* sizes;
-        const size_t* offsets;
-        int n;
-      };
-
-      const Source& src;
-      cuda::std::byte* const* windows;
-      int rank;
-      uint64_t epoch;
-      size_t firstWord = 0;
-
-      static constexpr bool packed = inputLayoutPacket == DataLayout::packed || inputLayoutPacket == DataLayout::packedV;
-
-      template<int Vectors>
-      __device__ __forceinline__
-      Word beginGroup() const {
-        if constexpr (packed) return src.words[firstWord + threadIdx.x];
-        else return {};
-      }
-
-      template<int BatchSize>
-      __device__ __forceinline__
-      void consume(const Word& broadcastWord, int, size_t localIndex, int firstPeer) const {
-        const size_t index = firstWord + localIndex;
-        Word values[BatchSize];
-        LRP* packets[BatchSize];
-        purlin::static_for<BatchSize>([&](auto p) {
-          const int peer = firstPeer + p;
-          packets[p] = reinterpret_cast<LRP*>(windows[peer]);
-          if constexpr (packed) {
-            values[p] = broadcastWord;
-          } else if constexpr (inputLayoutPacket == DataLayout::scattered) {
-            values[p] = src.words[peer * src.shardWords + index];
-          } else {
-            static_assert(inputLayoutPacket == DataLayout::scatteredV);
-            values[p] = index < src.sizes[peer] / sizeof(Word)
-              ? src.words[src.offsets[peer] / sizeof(Word) + index] : 0;
-          }
-        });
-        purlin::static_for<BatchSize>([&](auto p) {
-          if (firstPeer + p != rank) packets[p][index].write(values[p], epoch);
-        });
-      }
-
-      template<int Vectors>
-      __device__ __forceinline__
-      void finishGroup(const Word&, size_t) const {}
-    };
-
-    template<typename Element = void, typename BT = int>
     __device__ __forceinline__
-    static void run(const SnacArgs<BT> &args, const Context &ctx) {
-      const auto epochState = makeEpochState(ctx, args.bIdx);
-      if constexpr (VARLEN_ARRIVAL) {
-        postVarlenSignal<PurlinAtom>(ctx, epochState.senseBit, epochState.nextEpoch, args.bIdx);
-      }
-      runPackets<Element>(args, ctx);
-      if constexpr (VARLEN_ARRIVAL) {
-        awaitVarlenSignal<PurlinAtom>(ctx, epochState.senseBit, epochState.nextEpoch, args.bIdx);
-      }
-    }
-
-    template<typename Element = void, typename BT>
-    __device__ __forceinline__
-    static void runPackets(const SnacArgs<BT> &args, const Context &ctx) {
-      const LRArgs packets = makePacketArgs(args, ctx);
-      stage(packets);
-      if constexpr (op == ConsumeOp::copy) {
-        consume(packets);
-      } else {
-        consume<Element>(packets);
-      }
-      __syncthreads();
-      markEpoch(ctx, packets.bIdx, packets.flag);
-      markUnusedEpochs<PurlinAtom>(ctx, args.blocks, args.blocks, packets.flag, packets.tIdx);
-    }
-
-    __device__ __forceinline__
-    static void stage(const LRArgs& args) {
-      if constexpr (seam == Seam::head) {
-        stagePartitioned(args);
-      } else if constexpr (op == ConsumeOp::reduce && inputLayout == DataLayout::packed) {
-        stageFullBuffer(args);
-      } else {
-        constexpr int wordBytes = sizeof(LRP::RT);
-        using PacketConfig = Configuration<Config::THREADS, wordBytes, UNUSED, UNUSED,
-          Config::UNROLL_FACTOR, Config::WORLD_UNROLL, wordBytes>;
-        using PacketAtom = Atom<700, PacketConfig>;
-        using Stage = PacketStage<inputLayout>;
-        struct Destination : CopyArgs { Stage operation; };
-
-        constexpr bool transposedV = outputLayout == DataLayout::transposedV;
-        const typename Stage::Source src{
-          .words = reinterpret_cast<const LRP::RT*>(args.src),
-          .shardWords = args.bytes / wordBytes,
-          .sizes = transposedV ? args.inSizes : args.sizes,
-          .offsets = transposedV ? args.inOffsets : args.offsets,
-          .n = static_cast<int>(args.world),
-        };
-        Destination dst{.operation = {.src = src, .windows = args.staging,
-                                      .rank = args.rank, .epoch = args.flag}};
-        const size_t words = inputLayout == DataLayout::scatteredV && !transposedV
-          ? args.maxBytes / wordBytes : src.shardWords;
-        constexpr size_t tileWords = Config::THREADS;
-        const size_t stride = static_cast<size_t>(args.blocks) * tileWords;
-        for (size_t first = static_cast<size_t>(args.bIdx) * tileWords; first < words; first += stride) {
-          dst.operation.firstWord = first;
-          const size_t count = cuda::std::min(tileWords, words - first);
-          PacketAtom::copy(dst, src, count * wordBytes, nullptr);
-        }
-      }
-    }
-
-    __device__ __forceinline__
-    static void consume(const LRArgs& gArgs)
-      requires (op == ConsumeOp::copy) {
-      using VT = LRP::RT;
-      const auto* __restrict__ vS = reinterpret_cast<const VT*>(gArgs.src);
-      auto* __restrict__ vD = reinterpret_cast<VT*>(gArgs.dst);
-      const auto gridSize = static_cast<size_t>(Config::THREADS) * gArgs.blocks;
-      const auto elements = gArgs.bytes / sizeof(VT);
-      if constexpr (inputLayout == DataLayout::packedV || inputLayout == DataLayout::scatteredV) {
-        const auto gatherElements = gArgs.maxBytes / sizeof(VT);
-        for (size_t idx = gArgs.tIdx; idx < gatherElements; idx += gridSize) {
-          for (int i = 0; i < gArgs.world; ++i) {
-            const auto peer = (gArgs.rank + i) % gArgs.world;
-            const auto peerElements = gArgs.sizes[peer] / sizeof(VT);
-            if (idx < peerElements) {
-              const auto peerOffset = gArgs.offsets[peer] / sizeof(VT);
-              const auto offset = peerOffset + idx;
-              if (peer == gArgs.rank) {
-                if (!gArgs.isInPlace) {
-                  const auto sourceOffset = inputLayout == DataLayout::packedV ? idx :
-                    (gArgs.inOffsets[peer] / sizeof(VT)) + idx;
-                  vD[offset] = vS[sourceOffset];
-                }
-              }
-              else {
-                const auto* __restrict__ packets = reinterpret_cast<const LRP*>(
-                  gArgs.localStaging + gArgs.bufferStride * peer);
-                vD[offset] = packets[idx].read(gArgs.flag);
-              }
-            }
-          }
-        }
-      }
-      else {
-        for (size_t idx = gArgs.tIdx; idx < elements; idx += gridSize) {
-          for (int i = 0; i < gArgs.world; ++i) {
-            const auto peer = (gArgs.rank + i) % gArgs.world;
-            const auto offset = elements * peer + idx;
-            if (peer == gArgs.rank) {
-              if (!gArgs.isInPlace) {
-                const auto sourceOffset = inputLayout == DataLayout::packed ? idx : offset;
-                vD[offset] = vS[sourceOffset];
-              }
-            }
-            else {
-              const auto* __restrict__ packets = reinterpret_cast<const LRP*>(
-                gArgs.localStaging + gArgs.bufferStride * peer);
-              vD[offset] = packets[idx].read(gArgs.flag);
-            }
-          }
-        }
+    static void forPacketTiles(const LRArgs& args, size_t words, const auto& runTile) {
+      constexpr size_t tileWords = Config::THREADS;
+      const size_t stride = static_cast<size_t>(args.blocks) * tileWords;
+      for (size_t first = static_cast<size_t>(args.bIdx) * tileWords; first < words; first += stride) {
+        runTile(first, cuda::std::min(tileWords, words - first) * wordBytes);
       }
     }
 
     __device__ __forceinline__
     static bool isPeerStriped(const LRArgs& a) {
       return a.world > 4 && a.bytes <= 16UL * 1024UL;
-    }
-
-    template<typename Element>
-    __device__ __forceinline__
-    static void consume(const LRArgs& redArgs)
-      requires (op == ConsumeOp::reduce) {
-      if constexpr (seam == Seam::head) {
-        reducePartitioned<Element>(redArgs);
-      } else {
-        consumeFullBuffer<Element>(redArgs);
-      }
-    }
-
-    template<typename Element>
-    __device__ __forceinline__
-    static void consume(const LRArgs& redArgs)
-      requires (op == ConsumeOp::copy && seam == Seam::tail) {
-      gatherPartitioned<Element>(redArgs);
     }
 
     __device__ __forceinline__
@@ -1515,7 +1545,7 @@ namespace purlin {
     template<typename Element>
     __device__ __forceinline__
     static void consumeFullBuffer(const LRArgs& redArgs)
-      requires (op == ConsumeOp::reduce) {
+      requires (op == ConsumeOp::reduce && inputLayout == DataLayout::packed) {
       using VT = LRP::RT;
       constexpr RedOp reduceOp{};
       using VE = PackedElement<Element>::type;
@@ -1543,7 +1573,7 @@ namespace purlin {
       });
       size_t firstElement = redArgs.tIdx;
       size_t elementStride = gridSize;
-      if constexpr (inputLayout == DataLayout::packed && Config::MEMTYPE != MemType::multimem) {
+      if constexpr (Config::MEMTYPE != MemType::multimem) {
         if (peerStriped) {
           constexpr int warps = Config::THREADS / WARP_SIZE;
           const auto laneId = static_cast<int>(cuda::ptx::get_sreg_laneid());
@@ -1557,19 +1587,7 @@ namespace purlin {
         const auto reducePeer = [&](const int peer) {
           LVT valRaw{};
           if (peer == redArgs.rank) {
-            if constexpr (inputLayout == DataLayout::packed) {
-              valRaw = cuda::std::bit_cast<LVT>(vS[idx]);
-            }
-            else if constexpr (inputLayout == DataLayout::scatteredV) {
-              const auto peerElements = redArgs.sizes[peer] / sizeof(VT);
-              const auto sourceOffset = redArgs.offsets[peer] / sizeof(VT);
-              const auto value = idx < peerElements ? vS[sourceOffset + idx] : 0;
-              valRaw = cuda::std::bit_cast<LVT>(value);
-            }
-            else {
-              const auto sourceOffset = static_cast<size_t>(peer) * elements + idx;
-              valRaw = cuda::std::bit_cast<LVT>(vS[sourceOffset]);
-            }
+            valRaw = cuda::std::bit_cast<LVT>(vS[idx]);
           }
           else {
             const auto* __restrict__ packets = reinterpret_cast<const LRP*>(

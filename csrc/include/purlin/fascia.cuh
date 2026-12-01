@@ -61,6 +61,16 @@ namespace purlin::fascia {
     const Src& src;
     const RedOp reduceOp{};
 
+    __device__ __forceinline__
+    static Accumulator convert(const Value& raw) {
+      constexpr Converter<AccumType, VE> loadConv{};
+      Accumulator value;
+      purlin::static_for<vectorWidth>([&](auto lane) {
+        value[lane] = loadConv(raw[lane]);
+      });
+      return value;
+    }
+
     template<int Vectors>
     __device__ __forceinline__
     State<Vectors> beginGroup() const {
@@ -77,22 +87,25 @@ namespace purlin::fascia {
     template<int BatchSize, int Vectors>
     __device__ __forceinline__
     void consume(State<Vectors>& accumulators, int slot, size_t index, int firstSource) const {
-      constexpr Converter<AccumType, VE> loadConv{};
-      Value rawValues[BatchSize];
-      Accumulator values[BatchSize];
-      purlin::static_for<BatchSize>([&](auto p) {
-        const auto* __restrict__ source = reinterpret_cast<const Value*>(src[firstSource + p]);
-        rawValues[p] = source[index];
-      });
-      purlin::static_for<BatchSize>([&](auto p) {
-        purlin::static_for<vectorWidth>([&](auto lane) {
-          values[p][lane] = loadConv(rawValues[p][lane]);
+      if constexpr (requires { src.load(firstSource, index); }) {
+        purlin::static_for<BatchSize>([&](auto p) {
+          const auto raw = cuda::std::bit_cast<Value>(src.load(firstSource + p, index));
+          reduceOp(accumulators[slot], convert(raw));
         });
-      });
-      // Source batches and the values within each batch are visited in rank order.
-      purlin::static_for<BatchSize>([&](auto p) {
-        reduceOp(accumulators[slot], values[p]);
-      });
+      } else {
+        Value rawValues[BatchSize];
+        Accumulator values[BatchSize];
+        purlin::static_for<BatchSize>([&](auto p) {
+          const auto* __restrict__ source = reinterpret_cast<const Value*>(src[firstSource + p]);
+          rawValues[p] = source[index];
+        });
+        purlin::static_for<BatchSize>([&](auto p) {
+          values[p] = convert(rawValues[p]);
+        });
+        purlin::static_for<BatchSize>([&](auto p) {
+          reduceOp(accumulators[slot], values[p]);
+        });
+      }
     }
 
     template<int Vectors>
