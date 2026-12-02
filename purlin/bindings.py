@@ -112,9 +112,6 @@ std::uintptr_t purlin_initialize(const int& rank,
     cudaMemcpyHostToDevice, stream));
   auto* mcStagingTR = std::getenv("PURLIN_DISABLE_MULTIMEM") == nullptr ?
     reinterpret_cast<cuda::std::byte*>(mc_staging_ptr) : nullptr;
-  auto* mcStagingLR = mcStagingTR != nullptr &&
-    std::getenv("PURLIN_DISABLE_MULTIMEM_LR") == nullptr ?
-    mcStagingTR + offsetTR : nullptr;
   std::vector<uintptr_t> signalStash(world);
   const auto offsetSig = world;
   for (int i = 0; i < world; i++) {
@@ -144,7 +141,6 @@ std::uintptr_t purlin_initialize(const int& rank,
     .consumedSignals = static_cast<uint64_t**>(consumedSignals),
     .varLenSignals = static_cast<purlin::LRP**>(varLenSignals),
     .mcStagingTR = mcStagingTR,
-    .mcStagingLR = mcStagingLR,
   };
   const auto ctx = purlin::initialize(rank, world, workspace, stream, staging_size);
   CHECK_CUDA(cudaStreamSynchronize(stream));

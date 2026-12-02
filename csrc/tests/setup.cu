@@ -204,9 +204,7 @@ void checkMulticast(cudaStream_t stream) {
   auto managed = purlin::initialize(0, 2, stream, TestMemory{stats, Mapping::multicast}, purlin::MIN_CHUNK_SIZE);
   const auto& ctx = managed.context();
   const bool enabled = std::getenv("PURLIN_DISABLE_MULTIMEM") == nullptr;
-  const bool latencyEnabled = enabled && std::getenv("PURLIN_DISABLE_MULTIMEM_LR") == nullptr;
   require(ctx.mcStagingTR == (enabled ? peerPointer(ctx.staging, 0) : nullptr), "Invalid multicast staging");
-  require(ctx.mcStagingLR == (latencyEnabled ? peerPointer(ctx.stagingLR, 0) : nullptr), "Invalid multicast latency staging");
   purlin::finalize(managed, stream);
 }
 

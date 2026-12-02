@@ -40,7 +40,6 @@ namespace purlin {
     uint64_t** consumedSignals; // [world]
     LRP** varLenSignals; // [2, world]
     cuda::std::byte* mcStagingTR = nullptr;
-    cuda::std::byte* mcStagingLR = nullptr;
   };
   __host__ __forceinline__
   auto initialize(const int& rank, const int& world, const WorkspaceMemory& w, cudaStream_t stream,
@@ -70,7 +69,6 @@ namespace purlin {
     ctx.staging = w.stagingTR;
     ctx.stagingLR = w.stagingLR;
     ctx.mcStagingTR = w.mcStagingTR;
-    ctx.mcStagingLR = w.mcStagingLR;
     ctx.signals = w.signals;
     ctx.gatherSignals = w.gatherSignals;
     ctx.consumedSignals = w.consumedSignals;
@@ -241,9 +239,6 @@ namespace purlin {
       workspace.varLenSignals = detail::workspacePointerTable<LRP>(allocation.peers, lengthOffset, stream);
       if (std::getenv("PURLIN_DISABLE_MULTIMEM") == nullptr) {
         workspace.mcStagingTR = static_cast<cuda::std::byte*>(multicast);
-      }
-      if (workspace.mcStagingTR != nullptr && std::getenv("PURLIN_DISABLE_MULTIMEM_LR") == nullptr) {
-        workspace.mcStagingLR = workspace.mcStagingTR + 2 * stagingTRSize;
       }
       state_->ctx = purlin::initialize(rank, world, workspace, stream, stagingTRSize);
     }

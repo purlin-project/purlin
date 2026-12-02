@@ -142,7 +142,8 @@ namespace purlin {
           Policy::WORLD_UNROLL
         >;
         using PurlinAtomLR = Atom<NArch, LRConfig>;
-        const auto blocks = getLRBlocks<PurlinAtomLR::THREADS>(dispatchBytes);
+        const int peers = static_cast<int>(ctx.world);
+        const int blocks = getLRCopyBlocks<PurlinAtomLR::THREADS>(bytes, bytes * peers, peers);
         constexpr auto kS = copySmemBytes<PurlinAtomLR, Regime::latency>();
         launchAll2AllKernel<InputLayout, PurlinAtomLR, CollectiveConfigLR, kS>
           (src, dst, bytes, inSplits, outSplits, ctx, blocks, stream);

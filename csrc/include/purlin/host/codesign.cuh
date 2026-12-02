@@ -104,18 +104,13 @@ namespace purlin::host {
     static constexpr int ALT_THREADS = 0;
     static constexpr size_t ALT_MIN_BYTES = 0;
     static constexpr size_t ALT_MAX_BYTES = 0;
+    static constexpr int LR_DIRECT_THREADS = 128;
     static constexpr size_t LR_PARTITION_MIN_BYTES = 64UL * 1024UL;
     static constexpr size_t LR_PARTITION_MAX_BYTES = 512UL * 1024UL;
-    static constexpr size_t LR_MM_MAX_BYTES = static_cast<size_t>(-1);
     static constexpr size_t LR_PARTITION_SMALL_MAX_BYTES = 64UL * 1024UL;
     static constexpr size_t LR_WIDE_MIN_BYTES = 256UL * 1024UL;
-    static constexpr size_t LR_DIRECT_MAX_BYTES = 16UL * 1024UL;
     static constexpr int LR_PARTITION_SMALL_THREADS = 256;
     static constexpr int LR_WIDE_THREADS = 1024;
-    static constexpr int LR_DIRECT_BLOCKS_PER_PEER = 4;
-    static constexpr int LR_PARTITION_SMALL_BLOCKS_PER_PEER = 4;
-    static constexpr int LR_PARTITION_BLOCKS_PER_PEER = 3;
-    static constexpr int LR_WIDE_BLOCKS_PER_PEER = 4;
   };
 
   namespace detail {
@@ -249,7 +244,6 @@ namespace purlin::host {
       static constexpr int MAX_CONSUMER_BLOCKS = 32;
       // With only one peer, packet broadcasts provide no benefit once the
       // transfer is above the latency-oriented range.
-      static constexpr size_t LR_MM_MAX_BYTES = 32UL * 1024UL;
     };
 
     template<>
@@ -274,8 +268,6 @@ namespace purlin::host {
       static constexpr int PACED_MM_DEPTH = 2;
       static constexpr size_t LR_PARTITION_MIN_BYTES = 128UL * 1024UL;
       static constexpr size_t LR_PARTITION_MAX_BYTES = 1UL * 1024UL * 1024UL;
-      static constexpr size_t LR_MM_MAX_BYTES = 32UL * 1024UL;
-      static constexpr int LR_PARTITION_BLOCKS_PER_PEER = 4;
     };
 
     template<int World>
@@ -355,9 +347,6 @@ namespace purlin::host {
       static_assert(4 * LR_PARTITION_MAX_BYTES <= PACKET_EPOCH_BYTES,
         "world-eight partitioned LR packets must fit both buffer halves");
       static constexpr int LR_WIDE_THREADS = 512;
-      static constexpr int LR_WIDE_BLOCKS_PER_PEER = 8;
-      static_assert((8 - 1) * LR_WIDE_BLOCKS_PER_PEER <= MAX_NUM_CTAS,
-        "world-eight LR launch exceeds the CTA limit");
       static constexpr int STAGE_EXTENT = 4;
       static constexpr int MAX_CONSUMER_BLOCKS = 16;
       static constexpr size_t CHUNK_SIZE = 4UL * 1024UL * 1024UL;
@@ -692,7 +681,9 @@ namespace purlin::host {
   };
 
   template<int CodesignArch, int World>
-  struct AllReduceCodesign : detail::BaseAllReduce<World>{};
+  struct AllReduceCodesign : detail::BaseAllReduce<World> {
+    static constexpr int LR_DIRECT_THREADS = detail::BaseAllReduce<World>::LR_THREADS;
+  };
 
   template<int World>
   struct AllReduceCodesign<800, World> : detail::TendonAllReduce<World> {

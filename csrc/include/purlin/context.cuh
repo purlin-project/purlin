@@ -19,7 +19,6 @@ namespace purlin {
     cuda::std::byte** stagingLR = nullptr; // [2, PACKET_EPOCH_BYTES], symmetric
     cuda::std::byte** staging = nullptr; // [2, stagingTRSize], symmetric
     cuda::std::byte* mcStagingTR = nullptr; // multicast (NVLS) mapping of staging, or null
-    cuda::std::byte* mcStagingLR = nullptr; // multicast (NVLS) mapping of stagingLR, or null
     uint64_t** signals = nullptr; // [world], symmetric
     uint64_t** gatherSignals = nullptr; // [world], symmetric
     // Cyclic-staging backpressure: entry r on rank p carries the last chunk flag

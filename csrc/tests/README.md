@@ -13,8 +13,8 @@ with explicit launch configurations. Copy-engine and point-to-point examples use
 `purlin::NvshmemMemory` directly for symmetric buffers and peer mappings.
 
 Set `PURLIN_STAGING_TR_SIZE` to change the tests' staging allocation, for example
-`32M`. Set `PURLIN_DISABLE_MULTIMEM=1` to exercise unicast paths, or
-`PURLIN_DISABLE_MULTIMEM_LR=1` to disable multicast for latency staging only.
+`32M`. Set `PURLIN_DISABLE_MULTIMEM=1` to exercise the unicast throughput paths.
+Latency collectives always use peer packet stores.
 
 ## Targets
 
@@ -123,7 +123,6 @@ Run the setup checks with:
 cmake --build cmake-build-release --target testSetup testSetupNvshmem
 ./cmake-build-release/testSetup
 PURLIN_DISABLE_MULTIMEM=1 ./cmake-build-release/testSetup
-PURLIN_DISABLE_MULTIMEM_LR=1 ./cmake-build-release/testSetup
 NVSHMEM_BOOTSTRAP=MPI NVSHMEM_REMOTE_TRANSPORT=none \
   timeout 180s mpirun -n 2 ./cmake-build-release/testSetupNvshmem
 ```

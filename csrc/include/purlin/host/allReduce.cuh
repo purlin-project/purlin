@@ -19,6 +19,7 @@ namespace purlin {
       .workspace = workspace,
       .blocks = kArgs.blocks,
       .collBlocks = static_cast<int>(kArgs.blocks),
+      .headBlocks = kArgs.headBlocks,
     };
     purlin::allReduce<PurlinAtom, TPolicy, path, ro, Element>(args, ctx);
   }
@@ -27,18 +28,31 @@ namespace purlin {
   __host__ __forceinline__
   void launchAllReduceLatency(const cuda::std::byte* __restrict__ const& src,
     cuda::std::byte* __restrict__ const& dst, const size_t& bytes, const Context& ctx,
-    const int blocks, cudaStream_t stream) {
+    cudaStream_t stream) {
     const auto capacity = path == AllReducePath::direct ? ctx.packetStride / 2 :
       (ctx.packetStride / 4) * static_cast<size_t>(ctx.world);
     if (bytes > capacity) {
       throw std::invalid_argument("AllReduce payload exceeds packet capacity");
+    }
+    constexpr int threads = PurlinAtom::THREADS;
+    int headBlocks = 0;
+    int blocks;
+    if constexpr (path == AllReducePath::composed) {
+      constexpr int cap = MAX_NUM_CTAS / 2;
+      const size_t shardBytes = bytes / ctx.world_l;
+      headBlocks = getLRBlocks<threads, cap>(shardBytes);
+      const int tailBlocks = getLRBlocks<threads, cap>(bytes - shardBytes);
+      blocks = headBlocks + tailBlocks;
+    } else {
+      blocks = getLRBlocks<threads>(bytes);
     }
     constexpr auto kS = 0;
     const Args kArgs{
       .src = src,
       .dst = dst,
       .bytes = bytes,
-      .blocks = cuda::fast_mod_div<long int>{blocks}
+      .blocks = cuda::fast_mod_div<long int>{blocks},
+      .headBlocks = headBlocks
     };
     allReduceKernel<PurlinAtom, Element, CollectiveConfigLR, path, ro>
       <<<blocks, PurlinAtom::THREADS, kS, stream>>>(kArgs, ctx);
@@ -65,26 +79,6 @@ namespace purlin {
       <<<blocks, PurlinAtom::THREADS, kS, stream>>>(kArgs, ctx);
   }
 
-  template<int NArch, typename LRCfg, typename Element, AllReducePath path,
-    size_t MmMaxBytes = static_cast<size_t>(-1), ReduceOp ro = ReduceOp::add,
-    ReductionMode mode = ReductionMode::nonDeterministic>
-  __host__ __forceinline__
-  void launchAllReduceLatencyAuto(const cuda::std::byte* __restrict__ const& src,
-    cuda::std::byte* __restrict__ const& dst, const size_t& bytes, const Context& ctx,
-    const int blocks, cudaStream_t stream) {
-    // In the latency path, multimem only broadcasts packets with a multicast
-    // store. It does not perform the reduction, so any reduction operator works.
-    if constexpr (mode == ReductionMode::nonDeterministic && NArch >= 900) {
-      if (ctx.mcStagingLR != nullptr && bytes <= MmMaxBytes) {
-        launchAllReduceLatency<Atom<NArch, WithMultimem<LRCfg>>, Element, path, ro>(
-          src, dst, bytes, ctx, blocks, stream);
-        return;
-      }
-    }
-    launchAllReduceLatency<Atom<NArch, LRCfg>, Element, path, ro>(
-      src, dst, bytes, ctx, blocks, stream);
-  }
-
   template<typename Element, int NArch, int World, ReduceOp ro = ReduceOp::add,
     ReductionMode mode = ReductionMode::nonDeterministic,
     typename Policy = host::AllReduceCodesign<NArch, World>>
@@ -95,15 +89,11 @@ namespace purlin {
     constexpr auto latencyWorldUnroll = Policy::WORLD_UNROLL == AUTO ?
       host::getWorldUnroll<World>() : Policy::WORLD_UNROLL;
 
-    using LRConfig = Configuration<
-            Policy::LR_THREADS,
-      alignment,
-      UNUSED,
-      UNUSED,
-      Policy::UNROLL_FACTOR,
-      latencyWorldUnroll
-    >;
-    using PurlinAtomLR = Atom<NArch, LRConfig>;
+    const auto launchLatency = [&]<AllReducePath path, int threads>() {
+      using LRConfig = Configuration<threads, alignment, UNUSED, UNUSED, Policy::UNROLL_FACTOR, latencyWorldUnroll>;
+      launchAllReduceLatency<Atom<NArch, LRConfig>, Element, path, ro>(
+        src, dst, bytes, ctx, stream);
+    };
 
     const auto partitionWindow = ctx.world >= 4 &&
       bytes >= Policy::LR_PARTITION_MIN_BYTES && bytes <= Policy::LR_PARTITION_MAX_BYTES;
@@ -113,52 +103,21 @@ namespace purlin {
         if (bytes % shardAlignment != 0) {
           throw std::invalid_argument("Composed packet AllReduce requires bytes divisible by world * 8");
         }
-        const auto blocksPerPeer = bytes >= Policy::LR_WIDE_MIN_BYTES ?
-          Policy::LR_WIDE_BLOCKS_PER_PEER :
-          (bytes <= Policy::LR_PARTITION_SMALL_MAX_BYTES ?
-            Policy::LR_PARTITION_SMALL_BLOCKS_PER_PEER : Policy::LR_PARTITION_BLOCKS_PER_PEER);
-        const auto blocks = (ctx.world - 1) * blocksPerPeer;
         if (bytes <= Policy::LR_PARTITION_SMALL_MAX_BYTES) {
-          using SmallLRConfig = Configuration<
-                        Policy::LR_PARTITION_SMALL_THREADS,
-            alignment,
-            UNUSED,
-            UNUSED,
-            Policy::UNROLL_FACTOR,
-            latencyWorldUnroll
-          >;
-          launchAllReduceLatencyAuto<NArch, SmallLRConfig, Element, AllReducePath::composed, static_cast<size_t>(-1), ro, mode>(
-            src, dst, bytes, ctx, blocks, stream);
+          launchLatency.template operator()<AllReducePath::composed, Policy::LR_PARTITION_SMALL_THREADS>();
         }
         else if (bytes >= Policy::LR_WIDE_MIN_BYTES) {
-          using WideLRConfig = Configuration<
-                        Policy::LR_WIDE_THREADS,
-            alignment,
-            UNUSED,
-            UNUSED,
-            Policy::UNROLL_FACTOR,
-            latencyWorldUnroll
-          >;
-          launchAllReduceLatencyAuto<NArch, WideLRConfig, Element, AllReducePath::composed, static_cast<size_t>(-1), ro, mode>(
-            src, dst, bytes, ctx, blocks, stream);
+          launchLatency.template operator()<AllReducePath::composed, Policy::LR_WIDE_THREADS>();
         }
         else {
-          launchAllReduceLatencyAuto<NArch, LRConfig, Element, AllReducePath::composed, static_cast<size_t>(-1), ro, mode>(
-            src, dst, bytes, ctx, blocks, stream);
+          launchLatency.template operator()<AllReducePath::composed, Policy::LR_THREADS>();
         }
         return;
       }
     }
 
     if (bytes <= Policy::LATENCY_THRESHOLD) {
-      const auto remotePeers = ctx.world > 1 ? ctx.world - 1 : 1;
-      const auto blocks = ctx.world > 4 && bytes <= Policy::LR_DIRECT_MAX_BYTES ?
-        remotePeers * Policy::LR_DIRECT_BLOCKS_PER_PEER :
-        getLRBlocks<PurlinAtomLR::THREADS>(bytes);
-      // The full-buffer path can multicast the whole payload. Beyond
-      // LR_MM_MAX_BYTES, sending directly to the other ranks is faster.
-      launchAllReduceLatencyAuto<NArch, LRConfig, Element, AllReducePath::direct, Policy::LR_MM_MAX_BYTES, ro, mode>(
-        src, dst, bytes, ctx, blocks, stream);
+      launchLatency.template operator()<AllReducePath::direct, Policy::LR_DIRECT_THREADS>();
       return;
     }
 

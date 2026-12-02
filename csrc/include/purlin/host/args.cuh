@@ -17,18 +17,27 @@ do {                                                         \
 } while (0);
 #endif
 namespace purlin {
-  static constexpr auto MAX_LR_BLOCKS = 64;
   static constexpr auto SMEM_ALIGNMENT = 128;
   struct Args {
     const cuda::std::byte* const src;
     cuda::std::byte* const dst;
     const size_t bytes = 0;
     const cuda::fast_mod_div<long int> blocks;
+    const int headBlocks = 0;
   };
+
+  template<int threads, int cap = MAX_NUM_CTAS>
+  __host__ __forceinline__
+  int getLRBlocks(size_t bytes) {
+    return static_cast<int>(cuda::std::min(cuda::ceil_div(bytes, threads * sizeof(LRP::RT)), size_t{cap}));
+  }
+
   template<int threads>
   __host__ __forceinline__
-  auto getLRBlocks(const size_t& bytes) {
-    return static_cast<int>(cuda::std::min(cuda::ceil_div(bytes, threads * sizeof(LRP::RT)), static_cast<size_t>(MAX_LR_BLOCKS)));
+  int getLRCopyBlocks(size_t maxPeerBytes, size_t workBytes, int peers) {
+    const int tilesByPeer = peers * getLRBlocks<threads>(maxPeerBytes);
+    const int tilesBySum = getLRBlocks<threads>(workBytes) + peers - 1;
+    return cuda::std::clamp(cuda::std::min(tilesByPeer, tilesBySum), 1, static_cast<int>(MAX_NUM_CTAS));
   }
 
   template<typename PurlinAtom>

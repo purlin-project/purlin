@@ -100,7 +100,13 @@ namespace purlin {
         Policy::WORLD_UNROLL
       >;
       using PurlinAtomLR = Atom<NArch, LRConfig>;
-      const auto blocks = getLRBlocks<PurlinAtomLR::THREADS>(dispatchBytes);
+      constexpr bool variable = InputLayout == DataLayout::packedV;
+      const size_t totalBytes = variable ? ctx.vState.totalBytes : bytes * static_cast<int>(ctx.world);
+      const size_t localOffset = variable ? ctx.vState.offset : ctx.rank * bytes;
+      const bool inPlace = dst && src == dst + localOffset;
+      const size_t copyBytes = totalBytes - (inPlace ? bytes : 0);
+      const int peers = static_cast<int>(ctx.world) - static_cast<int>(inPlace);
+      const int blocks = getLRCopyBlocks<PurlinAtomLR::THREADS>(dispatchBytes, cuda::std::max(bytes, copyBytes), peers);
       constexpr auto kS = copySmemBytes<PurlinAtomLR, Regime::latency>();
       launchAllGatherKernel<InputLayout, PurlinAtomLR, CollectiveConfigLR, kS>
         (src, dst, bytes, ctx, sizes, blocks, stream);

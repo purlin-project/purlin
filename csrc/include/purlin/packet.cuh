@@ -75,16 +75,5 @@ namespace purlin {
   };
 
   static_assert(sizeof(LRP) == 16 && alignof(LRP) == 16);
-
-  __device__ __forceinline__
-  static void multimemStPacket(void* __restrict__ const& mc, const uint64_t& value,
-    const uint64_t& flag) {
-    asm volatile(R"ptx({
-      .reg .f32 v0, v1, f0, f1;
-      mov.b64 {v0, v1}, %1;
-      mov.b64 {f0, f1}, %2;
-      multimem.st.relaxed.sys.global.v4.f32 [%0], {v0, v1, f0, f1};
-    })ptx" :: "l"(mc), "l"(value), "l"(flag) : "memory");
-  }
 }
 #endif //PURLIN_REGIME_CUH

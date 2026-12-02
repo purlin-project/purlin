@@ -108,17 +108,24 @@ namespace purlin::fascia {
       }
     }
 
+    __device__ __forceinline__
+    void storeResult(size_t index, const Value& result) const {
+      reinterpret_cast<Value*>(dst)[index] = result;
+      if constexpr (requires { src.publish(index, result); }) {
+        src.publish(index, result);
+      }
+    }
+
     template<int Vectors>
     __device__ __forceinline__
     void finishGroup(const State<Vectors>& accumulators, size_t firstVector) const {
       constexpr Converter<VERaw, AccumType> storeConv{};
-      auto* __restrict__ destination = reinterpret_cast<Value*>(dst);
       purlin::static_for<Vectors>([&](auto slot) {
         Value result{};
         purlin::static_for<vectorWidth>([&](auto lane) {
           result[lane] = storeConv(accumulators[slot][lane]);
         });
-        destination[firstVector + static_cast<size_t>(slot) * Config::THREADS] = result;
+        storeResult(firstVector + static_cast<size_t>(slot) * Config::THREADS, result);
       });
     }
   };

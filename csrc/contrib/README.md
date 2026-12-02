@@ -61,8 +61,8 @@ auto managed = purlin::initialize(rank, world, stream, provider, 32UL * 1024 * 1
 
 It defaults to 256 MiB and must be between `MIN_CHUNK_SIZE` and `MAX_STAGING_SIZE`,
 inclusive, and a multiple of `MAX_ACCESS_ALIGNMENT`. Purlin sizes the allocation
-and latency-buffer offsets accordingly. `PURLIN_DISABLE_MULTIMEM` disables all
-multicast use; `PURLIN_DISABLE_MULTIMEM_LR` disables it for latency staging only.
+and latency-buffer offsets accordingly. `PURLIN_DISABLE_MULTIMEM` disables
+multicast for throughput collectives. Latency collectives use peer packet stores.
 
 ## Custom symmetric memory providers
 
