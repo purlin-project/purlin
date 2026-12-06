@@ -14,6 +14,12 @@
 #include "packet.cuh"
 
 namespace purlin {
+  // Deterministic uses rank-ordered unicast accumulation, even when multicast
+  // is available. Non-deterministic permits multimem without an ordering guarantee.
+  enum class ReductionMode {
+    nonDeterministic = 0,
+    deterministic = 1
+  };
   // Select how allReduce is carried out. The direct path reduces the whole
   // payload on every rank: two ranks in the throughput regime, and the
   // full-buffer packet exchange in the latency regime. The composed path is a fused

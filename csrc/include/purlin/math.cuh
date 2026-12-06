@@ -11,7 +11,8 @@ namespace purlin {
   enum class ReduceOp {
     add,
     mul,
-    max
+    max,
+    none
   };
   template<typename T, int N, int Alignment = sizeof(T) * N>
   struct alignas(Alignment) AlignedArray {

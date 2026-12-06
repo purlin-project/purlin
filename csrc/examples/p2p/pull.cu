@@ -9,6 +9,7 @@
 #include <purlin/benchmark/matx_validation.cuh>
 #include <purlin/benchmark/kernel.cuh>
 #include <purlin/core.cuh>
+#include <purlin/hostV2/collectives.cuh>
 
 constexpr auto threads = 256;
 constexpr auto unrollFactor = ARCH < 800 ? 8 : 2;
