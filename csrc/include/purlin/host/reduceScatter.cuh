@@ -13,7 +13,7 @@ namespace purlin {
   __launch_bounds__(PurlinAtom::THREADS, 1)
   __global__ void reduceScatterKernel(const __grid_constant__ Args kArgs, const __grid_constant__ Context ctx,
     const size_t* __restrict__ sizes) {
-    static_assert(InputLayout == DataLayout::scattered || InputLayout == DataLayout::scatteredV);
+    static_assert(baseLayout(InputLayout) == DataLayout::scattered);
     extern __shared__ __align__(SMEM_ALIGNMENT) cuda::std::byte workspace[];
     const SnacArgs<cuda::fast_mod_div<long int>> args{
       .dst = kArgs.dst,
@@ -24,7 +24,7 @@ namespace purlin {
       .blocks = kArgs.blocks,
       .collBlocks = static_cast<int>(kArgs.blocks),
     };
-    if constexpr (InputLayout == DataLayout::scatteredV) {
+    if constexpr (isVariable(InputLayout)) {
       purlin::reduceScatterV<PurlinAtom, TPolicy, Element, ro>(args, ctx);
     }
     else {
@@ -69,7 +69,7 @@ namespace purlin {
     cuda::std::byte* __restrict__ const& dst, const size_t& bytes, const size_t& dispatchBytes,
     const size_t* __restrict__ sizes, const Context& ctx, cudaStream_t stream) {
     constexpr auto alignment = 16;
-    using Policy = cuda::std::conditional_t<InputLayout == DataLayout::scatteredV,
+    using Policy = cuda::std::conditional_t<isVariable(InputLayout),
       host::ReduceScatterVCodesign<NArch, World>, host::ReduceScatterCodesign<NArch, World>>;
     constexpr auto latencyWorldUnroll = Policy::WORLD_UNROLL == AUTO ?
       host::getWorldUnroll<World>() : Policy::WORLD_UNROLL;
@@ -127,7 +127,7 @@ namespace purlin {
       Policy::CHUNK_SIZE
     >;
 
-    const auto footprint = InputLayout == DataLayout::scatteredV ? ctx.vState.totalBytes :
+    const auto footprint = isVariable(InputLayout) ? ctx.vState.totalBytes :
       bytes * static_cast<size_t>(static_cast<int>(ctx.world));
     if (footprint > ctx.stagingTRSize) {
       constexpr size_t cyclicChunkSize = Policy::CYCLIC_CHUNK_SIZE > 0 ?

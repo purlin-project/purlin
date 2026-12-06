@@ -44,23 +44,15 @@ namespace purlin {
                                        TPolicy::COLLECTIVE_TYPE == CollectiveType::chunked &&
                                        TPolicy::PER_STREAM_THRESHOLD > 0;
     static constexpr bool CYCLIC = TPolicy::STAGING_MODE == StagingMode::cyclic || PER_STREAM;
-    static constexpr bool PER_DEST = op == ConsumeOp::copy &&
-                                     (inputLayout == DataLayout::scattered || inputLayout == DataLayout::scatteredV);
-    static constexpr Notify NOTIFY =
-      TPolicy::COLLECTIVE_TYPE == CollectiveType::nonChunked ?
-        (PER_DEST ? Notify::one : Notify::allPeersDirect) :
-        (PER_DEST ? Notify::one :
-          (op == ConsumeOp::reduce && inputLayout != DataLayout::packed ?
-            Notify::listEntry : Notify::pointerList));
+    static constexpr bool PER_DEST = op == ConsumeOp::copy && baseLayout(inputLayout) == DataLayout::scattered;
+    static constexpr Notify NOTIFY = PER_DEST ? Notify::one :
+      TPolicy::COLLECTIVE_TYPE == CollectiveType::nonChunked ? Notify::allPeersDirect :
+      op == ConsumeOp::reduce && inputLayout != DataLayout::packed ? Notify::listEntry : Notify::pointerList;
     static_assert(!PER_DEST_V || PER_STREAM,
       "scatteredV -> transposedV requires the per-stream protocol");
-    // All ranks must advance epochs equally. Variable-size layouts use an
-    // agreed global size, since local notification counts can differ.
-    static constexpr bool UNIFORM_ADVANCE =
-        inputLayout == DataLayout::packedV || inputLayout == DataLayout::scatteredV;
     // Announce entry before any blocking work; wait for every peer's entry
     // before returning. Per-stream mode includes this in its size exchange.
-    static constexpr bool VARLEN_ARRIVAL = UNIFORM_ADVANCE && !PER_STREAM;
+    static constexpr bool VARLEN_ARRIVAL = isVariable(inputLayout) && !PER_STREAM;
 
     enum class Drain {
       none, // Resident staging uses sense-bit double buffering, with no extra drain.
@@ -372,9 +364,7 @@ namespace purlin {
         if constexpr (!Topology::PER_STREAM) {
           const auto tid = bIdx * PurlinAtom::THREADS + threadIdx.x;
           const auto chunkedEpoch = chunkedNextEpoch(epoch,
-            Topology::UNIFORM_ADVANCE ?
-            cuda::ceil_div(ctx.vState.maxBytes, CHUNK_SIZE) :
-            flag - epoch);
+            isVariable(inputLayout) ? cuda::ceil_div(ctx.vState.maxBytes, CHUNK_SIZE) : flag - epoch);
           markEpoch(ctx, bIdx, chunkedEpoch);
           if constexpr (ACTIVE_BLOCKS == AUTO) {
             markUnusedEpochs<PurlinAtom>(ctx, collBlocks, activeBlocks, chunkedEpoch, tid);
@@ -400,7 +390,8 @@ namespace purlin {
       auto *sizesP = reinterpret_cast<size_t *>(workspace + PurlinAtom::COPY_PIPELINE_SMEM_BYTES);
       auto *shiftedSizes = sizesP + MAX_RANKS_PER_DOMAIN;
       auto *offsets = shiftedSizes + MAX_RANKS_PER_DOMAIN;
-      if constexpr (inputLayout == DataLayout::scatteredV) {
+      constexpr bool variable = isVariable(inputLayout);
+      if constexpr (variable) {
         for (int i = static_cast<int>(threadIdx.x); i < ctx.world; i += PurlinAtom::THREADS) {
           sizesP[i] = splits[i];
           // The local slice sends no staging signal, so we rotate to the last slot and assign zero weight
@@ -409,11 +400,10 @@ namespace purlin {
         prefixSum<PurlinAtom::THREADS>(splits, offsets, workspace, ctx.world);
       }
       __syncthreads();
-      static_assert(inputLayout != DataLayout::scatteredV ||
-                    PurlinAtom::COPY_PIPELINE_SMEM_BYTES >= WEIGHTED_PEER_BLOCK_STATE_BYTES);
+      static_assert(!variable || PurlinAtom::COPY_PIPELINE_SMEM_BYTES >= WEIGHTED_PEER_BLOCK_STATE_BYTES);
       // Assign blocks by stream size only above the threshold
       const auto maxStream = out ? ctx.vState.maxOutBytes : ctx.vState.maxBytes;
-      const auto skewed = inputLayout == DataLayout::scatteredV &&
+      const auto skewed = variable &&
         maxStream >= TPolicy::WEIGHTED_MAPPING_MIN_BYTES &&
         isSkewed(out ? ctx.vState.totalOutBytes : ctx.vState.totalBytes, maxStream, ctx.world_l);
       auto peerBlock = skewed
@@ -422,8 +412,8 @@ namespace purlin {
       peerBlock.peer = skewed ? (peerBlock.peer + ctx.rank + 1) % ctx.world : peerBlock.peer;
       return ScatterMap{
         .peerBlock = peerBlock,
-        .bytesFor = inputLayout == DataLayout::scatteredV ? sizesP[peerBlock.peer] : bytes,
-        .offsetFor = inputLayout == DataLayout::scatteredV ? offsets[peerBlock.peer] : bytes * peerBlock.peer,
+        .bytesFor = variable ? sizesP[peerBlock.peer] : bytes,
+        .offsetFor = variable ? offsets[peerBlock.peer] : bytes * peerBlock.peer,
       };
     }
 
@@ -582,7 +572,7 @@ namespace purlin {
         static_assert(TPolicy::CHUNK_SIZE >= MIN_CHUNK_SIZE);
       }
       constexpr auto chunked = TPolicy::COLLECTIVE_TYPE == CollectiveType::chunked;
-      if constexpr (inputLayout == DataLayout::packed || inputLayout == DataLayout::packedV) {
+      if constexpr (baseLayout(inputLayout) == DataLayout::packed) {
         if (bIdx < TPolicy::PUT_BLOCKS) {
           uint64_t **signals = nullptr;
           if constexpr (chunked) {
@@ -606,13 +596,12 @@ namespace purlin {
         }
         const auto cBIdx = bIdx - TPolicy::PUT_BLOCKS;
         const auto consumerBlocks = static_cast<int>(blocks) - TPolicy::PUT_BLOCKS;
-        const auto skewed = inputLayout != DataLayout::packed &&
-                            isSkewed(ctx.vState.totalBytes, ctx.vState.maxBytes, ctx.world_l);
-        static_assert(inputLayout != DataLayout::packedV ||
-                      PurlinAtom::COPY_PIPELINE_SMEM_BYTES >= WEIGHTED_PEER_BLOCK_STATE_BYTES);
+        constexpr bool variable = isVariable(inputLayout);
+        const auto skewed = variable && isSkewed(ctx.vState.totalBytes, ctx.vState.maxBytes, ctx.world_l);
+        static_assert(!variable || PurlinAtom::COPY_PIPELINE_SMEM_BYTES >= WEIGHTED_PEER_BLOCK_STATE_BYTES);
         auto *__restrict__ sizesP = reinterpret_cast<size_t *>(workspace + PurlinAtom::COPY_PIPELINE_SMEM_BYTES);
         auto *__restrict__ offsets = sizesP + MAX_RANKS_PER_DOMAIN;
-        if constexpr (inputLayout == DataLayout::packedV) {
+        if constexpr (variable) {
           for (int i = static_cast<int>(threadIdx.x); i < ctx.world; i += PurlinAtom::THREADS) {
             sizesP[i] = sizes[i];
           }
@@ -622,8 +611,8 @@ namespace purlin {
         const auto peerBlock = skewed
                                  ? mapWeightedPeerBlock(cBIdx, consumerBlocks, sizesP, workspace, ctx.world)
                                  : mapPeerBlock(cBIdx, consumerBlocks / ctx.world);
-        const auto peerBytes = inputLayout == DataLayout::packedV ? sizesP[peerBlock.peer] : bytes;
-        const auto offset = inputLayout == DataLayout::packedV ? offsets[peerBlock.peer] : bytes * peerBlock.peer;
+        const auto peerBytes = variable ? sizesP[peerBlock.peer] : bytes;
+        const auto offset = variable ? offsets[peerBlock.peer] : bytes * peerBlock.peer;
         consume(
           dst + offset,
           peerBytes,
@@ -858,7 +847,7 @@ namespace purlin {
         size_t regionOffset = 0;
         if constexpr (seam == Seam::tail) {
           regionOffset = windowBytes * static_cast<size_t>(peerBlock.peer);
-        } else if constexpr (outputLayout == DataLayout::transposed || outputLayout == DataLayout::transposedV) {
+        } else if constexpr (baseLayout(outputLayout) == DataLayout::transposed) {
           regionOffset = windowBytes * static_cast<size_t>(ctx.rank);
         }
         const auto *__restrict__ srcBase =
@@ -1170,8 +1159,6 @@ namespace purlin {
     static constexpr bool CAN_TAIL = op == ConsumeOp::copy;
     static_assert(seam == Seam::none || (seam == Seam::head ? CAN_HEAD : CAN_TAIL),
       "this SNAC's consume has no hooks for the requested seam");
-    static constexpr bool VARLEN_ARRIVAL =
-        inputLayout == DataLayout::packedV || inputLayout == DataLayout::scatteredV;
     static_assert(COLLECTIVE_STATE_BYTES >= lrStateBytes<PurlinAtom>(),
       "the collective state region must hold the latency protocol's per-peer arrays and scan scratch");
 
@@ -1180,7 +1167,7 @@ namespace purlin {
     static void run(const SnacArgs<BT> &args, const Context &ctx) {
       const int cta = static_cast<int>(blockIdx.x);
       const auto epochState = makeEpochState(ctx, cta);
-      if constexpr (VARLEN_ARRIVAL) {
+      if constexpr (isVariable(inputLayout)) {
         postVarlenSignal<PurlinAtom>(ctx, epochState.senseBit, epochState.nextEpoch, cta);
       }
       const auto packets = Detail::makePacketArgs(args, ctx, epochState);
@@ -1190,7 +1177,7 @@ namespace purlin {
       markEpoch(ctx, cta, packets.flag);
       markUnusedEpochs<PurlinAtom>(ctx, args.collBlocks, args.collBlocks, packets.flag,
       cta * PurlinAtom::THREADS + threadIdx.x);
-      if constexpr (VARLEN_ARRIVAL) {
+      if constexpr (isVariable(inputLayout)) {
         awaitVarlenSignal<PurlinAtom>(ctx, epochState.senseBit, epochState.nextEpoch, cta);
       }
     }
@@ -1267,7 +1254,7 @@ namespace purlin {
         const LRArgs& args;
         size_t firstWord = 0;
 
-        static constexpr bool packed = inputLayout == DataLayout::packed || inputLayout == DataLayout::packedV;
+        static constexpr bool packed = baseLayout(inputLayout) == DataLayout::packed;
 
         template<int Vectors>
         __device__ __forceinline__
@@ -1395,7 +1382,7 @@ namespace purlin {
           .bIdx = args.bIdx,
           .isInPlace = false,
         };
-        if constexpr (VARLEN_ARRIVAL) {
+        if constexpr (isVariable(inputLayout)) {
           auto* offsets = reinterpret_cast<size_t*>(args.workspace);
           auto* sizes = offsets + MAX_RANKS_PER_DOMAIN;
           auto* inSizes = sizes + MAX_RANKS_PER_DOMAIN;
@@ -1419,9 +1406,8 @@ namespace purlin {
           __syncthreads();
         }
         if constexpr (seam == Seam::none) {
-          if constexpr (op == ConsumeOp::copy &&
-                        (inputLayout == DataLayout::packed || inputLayout == DataLayout::packedV)) {
-            const size_t offset = inputLayout == DataLayout::packedV ? packets.offsets[ctx.rank] : ctx.rank * bytes;
+          if constexpr (op == ConsumeOp::copy && baseLayout(inputLayout) == DataLayout::packed) {
+            const size_t offset = isVariable(inputLayout) ? packets.offsets[ctx.rank] : ctx.rank * bytes;
             packets.isInPlace = args.dst && args.src == args.dst + offset;
           }
           return packets;
@@ -1449,7 +1435,7 @@ namespace purlin {
 
       __device__ __forceinline__
       static void forCopyTiles(const LRArgs& args, const auto& runTile) {
-        constexpr bool variable = inputLayout == DataLayout::packedV || inputLayout == DataLayout::scatteredV;
+        constexpr bool variable = isVariable(inputLayout);
         constexpr size_t tileWords = Config::THREADS;
         const size_t rowWords = alignUp((variable ? args.maxBytes : args.bytes) / wordBytes, tileWords);
         const int rows = static_cast<int>(args.world) - static_cast<int>(args.isInPlace);
@@ -1471,10 +1457,7 @@ namespace purlin {
   // into staging for the tail, which skips its own stage.
   //
   // In latency mode, separate CTA groups publish and consume result packets.
-  consteval bool fixedSizeLayout(const DataLayout layout) {
-    return layout != DataLayout::packedV && layout != DataLayout::scatteredV &&
-      layout != DataLayout::transposedV;
-  }
+
   // Change only the seam role, preserving all parameters and regime selection.
   template<typename S, Seam seam>
   struct WithSeam;
@@ -1511,8 +1494,7 @@ namespace purlin {
     static_assert(Head::RO == Tail::RO, "the head and tail share one reduction operator");
     static_assert(Head::CAN_HEAD && Tail::CAN_TAIL,
       "the head's consume must publish into the seam and the tail's consume must read it");
-    static_assert(fixedSizeLayout(Head::OUTPUT) && fixedSizeLayout(Tail::INPUT) &&
-                  fixedSizeLayout(Tail::OUTPUT),
+    static_assert(!isVariable(Head::OUTPUT) && !isVariable(Tail::OUTPUT),
       "Compose splits the payload into equal shards so variable-size layouts are not supported");
     static_assert(Head::INPUT == DataLayout::scattered,
       "the in-place seam needs a scattered head input");

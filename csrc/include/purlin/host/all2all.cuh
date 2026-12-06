@@ -41,7 +41,7 @@ namespace purlin {
   __global__ void all2allKernel(const __grid_constant__ Args kArgs,
     const size_t* __restrict__ inSplits, const size_t* __restrict__ outSplits,
     const __grid_constant__ Context ctx) {
-    static_assert(InputLayout == DataLayout::scattered || InputLayout == DataLayout::scatteredV);
+    static_assert(baseLayout(InputLayout) == DataLayout::scattered);
     extern __shared__ __align__(SMEM_ALIGNMENT) cuda::std::byte workspace[];
     const SnacArgs<cuda::fast_mod_div<long int>> args{
       .dst = kArgs.dst,
@@ -53,7 +53,7 @@ namespace purlin {
       .blocks = kArgs.blocks,
       .collBlocks = static_cast<int>(kArgs.blocks),
     };
-    if constexpr (InputLayout == DataLayout::scatteredV) {
+    if constexpr (isVariable(InputLayout)) {
       purlin::all2allV<PurlinAtom, TPolicy>(args, ctx);
     }
     else {
@@ -90,7 +90,7 @@ namespace purlin {
     const size_t* __restrict__ inSplits, const size_t* __restrict__ outSplits, Context& ctx,
     const int& targetPutBlocks, const int& maxConsumerBlocks, cudaStream_t stream,
     const bool& consumerFloor = false) {
-    if constexpr (InputLayout == DataLayout::scatteredV) {
+    if constexpr (isVariable(InputLayout)) {
       if (TPolicy::PER_STREAM_THRESHOLD > ctx.packetStride / 2) {
         throw std::invalid_argument("All2AllV threshold exceeds packet capacity");
       }
@@ -101,8 +101,7 @@ namespace purlin {
     const auto stagingBlocks = putBlocksPerPeer * actualWorld;
     const auto putBlocks = stagingBlocks + TPolicy::LOCAL_PUT_BLOCKS;
     ctx.stagingBlocks = static_cast<int>(stagingBlocks);
-    if constexpr (InputLayout == DataLayout::scatteredV ||
-      TPolicy::STAGING_MODE == StagingMode::cyclic) {
+    if constexpr (isVariable(InputLayout) || TPolicy::STAGING_MODE == StagingMode::cyclic) {
       auto slots = cyclicSlotCount(ctx.stagingTRSize, TPolicy::CHUNK_SIZE, ctx.world);
       if constexpr (TPolicy::CYCLIC_STREAM_CHUNK > 0) {
         constexpr auto ratio = static_cast<int>(TPolicy::CYCLIC_STREAM_CHUNK / TPolicy::CHUNK_SIZE);
@@ -124,11 +123,11 @@ namespace purlin {
     const size_t* __restrict__ inSplits, const size_t* __restrict__ outSplits,
     Context& ctx, cudaStream_t stream) {
     constexpr auto alignment = 16;
-    using Policy = cuda::std::conditional_t<InputLayout == DataLayout::scatteredV,
+    using Policy = cuda::std::conditional_t<isVariable(InputLayout),
       host::All2AllVCodesign<NArch, World>, host::All2AllCodesign<NArch, World>>;
     constexpr auto latencyThreshold = Policy::LATENCY_THRESHOLD;
 
-    if constexpr (InputLayout == DataLayout::scattered) {
+    if constexpr (!isVariable(InputLayout)) {
       if (dispatchBytes <= latencyThreshold) {
         if (dispatchBytes > ctx.packetStride / 2) {
           throw std::invalid_argument("All2All payload exceeds packet capacity");
@@ -188,7 +187,7 @@ namespace purlin {
       Policy::LATENCY_THRESHOLD
     >;
 
-    if constexpr (InputLayout == DataLayout::scattered) {
+    if constexpr (!isVariable(InputLayout)) {
       const auto footprint = bytes * static_cast<size_t>(static_cast<int>(ctx.world));
       if (footprint > ctx.stagingTRSize) {
         constexpr size_t cyclicChunkSize = Policy::CYCLIC_CHUNK_SIZE > 0 ?
@@ -209,7 +208,7 @@ namespace purlin {
       }
     }
 
-    if constexpr (InputLayout == DataLayout::scatteredV) {
+    if constexpr (isVariable(InputLayout)) {
       static_assert(Policy::CHUNK_SIZE_LARGE == 0 || Policy::CHUNK_SIZE_LARGE == Policy::CHUNK_SIZE,
         "a2aV bands must share one chunk size");
       using VChunkedConfig = CollectiveConfig<

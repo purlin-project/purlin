@@ -107,13 +107,19 @@ namespace purlin {
   // These layouts describe how a buffer is divided among ranks. A collective
   // transforms one layout into another:
   enum class DataLayout {
-    packed, // One contiguous payload with no rank partitioning.
-    packedV, // A contiguous payload whose size varies by rank.
-    scattered, // Partitioned by rank; slice r belongs to rank r.
-    scatteredV, // Rank-partitioned with variable-size slices.
-    transposed, // My slice r corresponds to rank r's slice addressed to me.
-    transposedV // Transposed with variable-size slices.
+    packed = 0, // One contiguous payload with no rank partitioning.
+    packedV = packed | 1, // A contiguous payload whose size varies by rank.
+    scattered = 2, // Partitioned by rank; slice r belongs to rank r.
+    scatteredV = scattered | 1, // Rank-partitioned with variable-size slices.
+    transposed = 4, // My slice r corresponds to rank r's slice addressed to me.
+    transposedV = transposed | 1 // Transposed with variable-size slices.
   };
+  __host__ __device__ constexpr bool isVariable(DataLayout layout) {
+    return (static_cast<int>(layout) & 1) != 0;
+  }
+  __host__ __device__ constexpr DataLayout baseLayout(DataLayout layout) {
+    return static_cast<DataLayout>(static_cast<int>(layout) & ~1);
+  }
 
   template<int NArch, typename Element, ReduceOp ro>
   consteval bool multimemReducible() {

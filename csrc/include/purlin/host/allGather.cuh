@@ -31,7 +31,7 @@ namespace purlin {
   __launch_bounds__(PurlinAtom::THREADS, 1)
   __global__ void allGatherKernel(const __grid_constant__ Args kArgs, const __grid_constant__ Context ctx,
     const size_t* __restrict__ sizes) {
-    static_assert(InputLayout == DataLayout::packed || InputLayout == DataLayout::packedV);
+    static_assert(baseLayout(InputLayout) == DataLayout::packed);
     extern __shared__ __align__(SMEM_ALIGNMENT) cuda::std::byte workspace[];
     const SnacArgs<cuda::fast_mod_div<long int>> args{
       .dst = kArgs.dst,
@@ -42,7 +42,7 @@ namespace purlin {
       .blocks = kArgs.blocks,
       .collBlocks = static_cast<int>(kArgs.blocks),
     };
-    if constexpr (InputLayout == DataLayout::packedV) {
+    if constexpr (isVariable(InputLayout)) {
       purlin::allGatherV<PurlinAtom, TPolicy>(args, ctx);
     }
     else {
@@ -79,7 +79,7 @@ namespace purlin {
   }
 
   template<DataLayout InputLayout, int NArch, int World,
-    typename Policy = cuda::std::conditional_t<InputLayout == DataLayout::packedV,
+    typename Policy = cuda::std::conditional_t<isVariable(InputLayout),
       host::AllGatherVCodesign<NArch, World>, host::AllGatherCodesign<NArch, World>>>
   __host__ __forceinline__
   void allGatherTuned(const cuda::std::byte* __restrict__ const& src,
@@ -100,7 +100,7 @@ namespace purlin {
         Policy::WORLD_UNROLL
       >;
       using PurlinAtomLR = Atom<NArch, LRConfig>;
-      constexpr bool variable = InputLayout == DataLayout::packedV;
+      constexpr bool variable = isVariable(InputLayout);
       const size_t totalBytes = variable ? ctx.vState.totalBytes : bytes * static_cast<int>(ctx.world);
       const size_t localOffset = variable ? ctx.vState.offset : ctx.rank * bytes;
       const bool inPlace = dst && src == dst + localOffset;
