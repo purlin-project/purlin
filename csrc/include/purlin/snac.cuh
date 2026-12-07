@@ -189,22 +189,6 @@ namespace purlin {
     return static_cast<size_t>(globalMax);
   }
 
-  template<typename PurlinAtom, Regime regime = Regime::throughput>
-  consteval int copySmemBytes() {
-    return COLLECTIVE_STATE_BYTES +
-      (regime == Regime::throughput ? PurlinAtom::COPY_PIPELINE_SMEM_BYTES : 0);
-  }
-  template<typename PurlinAtom, Regime regime = Regime::throughput>
-  consteval int redSmemBytes() {
-    return COLLECTIVE_STATE_BYTES +
-      (regime == Regime::throughput ? PurlinAtom::RED_PIPELINE_SMEM_BYTES : 0);
-  }
-  // Copy and reduction phases reuse the workspace, so reserve the larger size.
-  template<typename PurlinAtom, Regime regime = Regime::throughput>
-  consteval int snacSmemBytes() {
-    return cuda::std::max(copySmemBytes<PurlinAtom, regime>(), redSmemBytes<PurlinAtom, regime>());
-  }
-
   template<
     typename PurlinAtom,
     typename TPolicy,
@@ -1150,8 +1134,6 @@ namespace purlin {
     static constexpr bool CAN_TAIL = op == ConsumeOp::copy;
     static_assert(seam == Seam::none || (seam == Seam::head ? CAN_HEAD : CAN_TAIL),
       "this SNAC's consume has no hooks for the requested seam");
-    static_assert(COLLECTIVE_STATE_BYTES >= 4 * MAX_RANKS_PER_DOMAIN * sizeof(size_t),
-      "the collective state region must hold the latency protocol's per-peer arrays");
 
     template<typename Element = void, typename BT = int>
     __device__ __forceinline__

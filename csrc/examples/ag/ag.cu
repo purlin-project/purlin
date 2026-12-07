@@ -9,6 +9,7 @@
 #include <purlin/benchmark/kernel.cuh>
 #include <purlin/benchmark/matx_validation.cuh>
 #include <purlin/benchmark/purlin_runtime.cuh>
+#include <purlin/host/allGather.cuh>
 
 constexpr auto threads = 128;
 constexpr auto unrollFactor = 2;
@@ -126,13 +127,13 @@ void agHost(const bench::KernelOptions& options) {
     purlin::UNUSED,
     CHUNK_SIZE
   >;
-  constexpr auto kSTR = purlin::copySmemBytes<PurlinAtomTR>();
-  constexpr auto kSTR128 = purlin::copySmemBytes<PurlinAtomTR128>();
-  constexpr auto kSLR = purlin::copySmemBytes<PurlinAtomLR, purlin::Regime::latency>();
-  bench::configureKernel(allGather<PurlinAtomTR, nonChunkedConfig>, kSTR, prop);
-  bench::configureKernel(allGather<PurlinAtomTR128, nonChunkedConfig>, kSTR128, prop);
-  bench::configureKernel(allGather<PurlinAtomTR, chunkedConfig>, kSTR, prop);
-  bench::configureKernel(allGather<PurlinAtomLR, purlin::CollectiveConfigLR>, kSLR, prop);
+  constexpr auto layout = purlin::DataLayout::packed;
+  constexpr auto nonChunkedSmem = purlin::AG::smemBytes<PurlinAtomTR, nonChunkedConfig>(layout);
+  constexpr auto nonChunkedSmem128 = purlin::AG::smemBytes<PurlinAtomTR128, nonChunkedConfig>(layout);
+  constexpr auto chunkedSmem = purlin::AG::smemBytes<PurlinAtomTR, chunkedConfig>(layout);
+  bench::configureKernel(allGather<PurlinAtomTR, nonChunkedConfig>, nonChunkedSmem, prop);
+  bench::configureKernel(allGather<PurlinAtomTR128, nonChunkedConfig>, nonChunkedSmem128, prop);
+  bench::configureKernel(allGather<PurlinAtomTR, chunkedConfig>, chunkedSmem, prop);
   const auto blockLimit = options.maxBlocks <= 0 ? (world == 2 ? 32 : 32 / world) : options.maxBlocks;
   const auto CTAsUpperLR = cuda::std::min(64U, cuda::std::bit_floor(static_cast<uint32_t>(num_sms)));
   const auto maxCTAs = cuda::std::min(static_cast<size_t>(num_sms), purlin::MAX_NUM_CTAS);
@@ -184,16 +185,16 @@ void agHost(const bench::KernelOptions& options) {
     const auto operation = [&] {
       if (isLR) {
         allGather<PurlinAtomLR, purlin::CollectiveConfigLR>
-          <<<blocks, PurlinAtomLR::THREADS, kSLR, stream>>>(kArgs, ctx);
+          <<<blocks, PurlinAtomLR::THREADS, 0, stream>>>(kArgs, ctx);
       } else if (localBytes > CHUNK_SIZE) {
         allGather<PurlinAtomTR, chunkedConfig>
-          <<<blocks, PurlinAtomTR::THREADS, kSTR, stream>>>(kArgs, ctx);
+          <<<blocks, PurlinAtomTR::THREADS, chunkedSmem, stream>>>(kArgs, ctx);
       } else if (world >= 4 && localBytes >= t128Lower && localBytes <= t128Higher) {
         allGather<PurlinAtomTR128, nonChunkedConfig>
-          <<<blocks, PurlinAtomTR128::THREADS, kSTR128, stream>>>(kArgs, ctx);
+          <<<blocks, PurlinAtomTR128::THREADS, nonChunkedSmem128, stream>>>(kArgs, ctx);
       } else {
         allGather<PurlinAtomTR, nonChunkedConfig>
-          <<<blocks, PurlinAtomTR::THREADS, kSTR, stream>>>(kArgs, ctx);
+          <<<blocks, PurlinAtomTR::THREADS, nonChunkedSmem, stream>>>(kArgs, ctx);
       }
     };
     operation();

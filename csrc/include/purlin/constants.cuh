@@ -14,8 +14,6 @@ namespace purlin {
 #endif
   constexpr auto MAX_RANKS_PER_DOMAIN = 16;
   static_assert(sizeof(cuda::std::byte*) == sizeof(size_t));
-  constexpr auto COLLECTIVE_STATE_BYTES = cuda::round_up(
-    MAX_RANKS_PER_DOMAIN * 5 * sizeof(size_t) + 256, 128);
   constexpr auto PACKET_EPOCH_BYTES = 8UL * 1024UL * 1024UL;
   constexpr auto MIN_CHUNK_SIZE = 256 * 1024UL;
   static constexpr size_t MAX_NUM_CTAS = 64;

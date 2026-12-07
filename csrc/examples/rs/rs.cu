@@ -9,6 +9,7 @@
 #include <purlin/benchmark/kernel.cuh>
 #include <purlin/benchmark/matx_validation.cuh>
 #include <purlin/benchmark/purlin_runtime.cuh>
+#include <purlin/host/args.cuh>
 
 constexpr auto threads = 128; // A100: 256;
 constexpr auto unrollFactor = 2;
@@ -111,11 +112,11 @@ void rsHost(const bench::KernelOptions& options) {
     purlin::UNUSED,
     CHUNK_SIZE
   >;
-  constexpr auto kSTR = purlin::snacSmemBytes<PurlinAtomTR>();
-  constexpr auto kSLR = purlin::redSmemBytes<PurlinAtomLR, purlin::Regime::latency>();
-  bench::configureKernel(reduceScatter<PurlinAtomTR, DataType, nonChunkedConfig>, kSTR, prop);
-  bench::configureKernel(reduceScatter<PurlinAtomTR, DataType, chunkedConfig>, kSTR, prop);
-  bench::configureKernel(reduceScatter<PurlinAtomLR, DataType, purlin::CollectiveConfigLR>, kSLR, prop);
+  constexpr auto layout = purlin::DataLayout::scattered;
+  constexpr auto nonChunkedSmem = purlin::stagedReductionSmemBytes<PurlinAtomTR, nonChunkedConfig>(layout);
+  constexpr auto chunkedSmem = purlin::stagedReductionSmemBytes<PurlinAtomTR, chunkedConfig>(layout);
+  bench::configureKernel(reduceScatter<PurlinAtomTR, DataType, nonChunkedConfig>, nonChunkedSmem, prop);
+  bench::configureKernel(reduceScatter<PurlinAtomTR, DataType, chunkedConfig>, chunkedSmem, prop);
   const auto CTAsUpperLR = cuda::std::min(64U, cuda::std::bit_floor(static_cast<uint32_t>(num_sms)));
 
   const size_t maximumElements = options.maxBytes / sizeof(DataType);
@@ -168,13 +169,13 @@ void rsHost(const bench::KernelOptions& options) {
     const auto operation = [&] {
       if (isLR) {
         reduceScatter<PurlinAtomLR, DataType, purlin::CollectiveConfigLR>
-          <<<blocks, PurlinAtomLR::THREADS, kSLR, stream>>>(kArgs, ctx);
+          <<<blocks, PurlinAtomLR::THREADS, 0, stream>>>(kArgs, ctx);
       } else if (bytes <= CHUNK_SIZE) {
         reduceScatter<PurlinAtomTR, DataType, nonChunkedConfig>
-          <<<blocks, PurlinAtomTR::THREADS, kSTR, stream>>>(kArgs, ctx);
+          <<<blocks, PurlinAtomTR::THREADS, nonChunkedSmem, stream>>>(kArgs, ctx);
       } else {
         reduceScatter<PurlinAtomTR, DataType, chunkedConfig>
-          <<<blocks, PurlinAtomTR::THREADS, kSTR, stream>>>(kArgs, ctx);
+          <<<blocks, PurlinAtomTR::THREADS, chunkedSmem, stream>>>(kArgs, ctx);
       }
     };
     operation();
