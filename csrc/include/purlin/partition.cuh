@@ -5,8 +5,7 @@
 #ifndef PURLIN_PARTITION_CUH
 #define PURLIN_PARTITION_CUH
 #include "static_for.cuh"
-#include <cub/cub.cuh>
-#include <cuda/ptx>
+#include "math.cuh"
 #include "constants.cuh"
 namespace purlin {
   __host__ __device__ __forceinline__
@@ -23,28 +22,27 @@ namespace purlin {
     const int intraIdx;
     const int blockSetSize;
   };
-  __host__ __device__ __forceinline__
-  constexpr size_t getWeightedPeerBlockStateBytes() {
-    using ByteReduce = cub::WarpReduce<size_t>;
-    using IntReduce = cub::WarpReduce<int>;
-    size_t offset = 0;
-    offset = alignUp(offset, alignof(size_t));
-    offset += MAX_RANKS_PER_DOMAIN * sizeof(size_t);
-    offset = alignUp(offset, alignof(size_t));
-    offset += sizeof(size_t);
-    offset = alignUp(offset, alignof(int));
-    offset += MAX_RANKS_PER_DOMAIN * sizeof(int);
-    offset = alignUp(offset, alignof(int));
-    offset += MAX_RANKS_PER_DOMAIN * sizeof(int);
-    offset = alignUp(offset, alignof(int));
-    offset += sizeof(int);
-    offset = alignUp(offset, alignof(typename ByteReduce::TempStorage));
-    offset += sizeof(typename ByteReduce::TempStorage);
-    offset = alignUp(offset, alignof(typename IntReduce::TempStorage));
-    offset += sizeof(typename IntReduce::TempStorage);
-    return cuda::std::bit_ceil(static_cast<uint32_t>(offset));
+  constexpr auto WEIGHTED_PEER_BLOCK_STATE_BYTES = MAX_RANKS_PER_DOMAIN * (sizeof(size_t) + 2 * sizeof(int));
+
+  template<typename T>
+  __device__ __forceinline__
+  void prefixSum(const T* __restrict__ inputs, T* __restrict__ offsets, int n) {
+    if (threadIdx.x >= WARP_SIZE) return;
+    const auto lane = cuda::ptx::get_sreg_laneid();
+    T carry = 0;
+    for (int first = 0; first < n; first += WARP_SIZE) {
+      const int index = first + lane;
+      T sum = index > 0 && index < n ? inputs[index - 1] : T{0};
+      purlin::static_for<cuda::ilog2(WARP_SIZE)>([&](auto step) {
+        constexpr int distance = 1 << step;
+        const T left = __shfl_up_sync(0xffffffff, sum, distance);
+        if (lane >= distance) sum += left;
+      });
+      if (index < n) offsets[index] = carry + sum;
+      if (n - first <= WARP_SIZE) break;
+      carry += __shfl_sync(0xffffffff, sum, WARP_SIZE - 1);
+    }
   }
-  constexpr auto WEIGHTED_PEER_BLOCK_STATE_BYTES = getWeightedPeerBlockStateBytes();
 
   __device__ __forceinline__
   static auto mapPeerBlock(const int bIdx, const int blockSetSize) {
@@ -94,24 +92,17 @@ namespace purlin {
   constexpr auto isSkewed(const size_t& totalBytes, const size_t& maxBytes, const WT& world) {
     return maxBytes >= 2 * (totalBytes / world);
   }
-  template<typename WT>
+  template<int arch = 700, typename WT>
   __device__ __forceinline__
   static auto mapWeightedPeerBlock(const int bIdx, const int consumerBlocks,
     const size_t* __restrict__ const& sizes,
     cuda::std::byte* __restrict__ const& workspace,
     const WT& world) {
     static_assert(cuda::std::is_same_v<WT, int> || cuda::std::is_same_v<WT, cuda::fast_mod_div<int, true>>);
-    using ByteReduce = cub::WarpReduce<size_t>;
-    using IntReduce = cub::WarpReduce<int>;
+    constexpr WarpReduce<arch, ReduceOp::add> sum{};
     auto* __restrict__ remainders = reinterpret_cast<size_t*>(workspace);
-    auto* __restrict__ totalBytes = remainders + MAX_RANKS_PER_DOMAIN;
-    auto* __restrict__ blockCounts = reinterpret_cast<int*>(totalBytes + 1);
+    auto* __restrict__ blockCounts = reinterpret_cast<int*>(remainders + MAX_RANKS_PER_DOMAIN);
     auto* __restrict__ blockOffsets = blockCounts + MAX_RANKS_PER_DOMAIN;
-    auto* __restrict__ nonzeroPeers = blockOffsets + MAX_RANKS_PER_DOMAIN;
-    auto* __restrict__ byteReduceStorage =
-      reinterpret_cast<typename ByteReduce::TempStorage*>(nonzeroPeers + 1);
-    auto* __restrict__ intReduceStorage =
-      reinterpret_cast<typename IntReduce::TempStorage*>(byteReduceStorage + 1);
     const int worldI = world;
     const auto laneId = static_cast<int>(cuda::ptx::get_sreg_laneid());
     const auto warpId = static_cast<int>(threadIdx.x / WARP_SIZE);
@@ -123,37 +114,32 @@ namespace purlin {
         localBytes += peerBytes;
         localNonzeroPeers += peerBytes > 0;
         blockCounts[peer] = 0;
-        blockOffsets[peer] = 0;
         remainders[peer] = 0;
       }
-      const auto totalBytesReduced = ByteReduce(*byteReduceStorage).Sum(localBytes);
-      const auto nonzeroPeersReduced = IntReduce(*intReduceStorage).Sum(localNonzeroPeers);
-      if (!laneId) {
-        *totalBytes = totalBytesReduced;
-        *nonzeroPeers = nonzeroPeersReduced;
-      }
+      const auto totalBytes = sum(localBytes);
+      const auto nonzeroPeers = sum(localNonzeroPeers);
       __syncwarp();
 
-      if (*totalBytes == 0 || consumerBlocks <= 0) {
+      if (totalBytes == 0 || consumerBlocks <= 0) {
         if (!laneId) {
           blockCounts[0] = consumerBlocks;
         }
       }
-      else if (consumerBlocks >= *nonzeroPeers) {
-        const auto remainingBlocks = consumerBlocks - *nonzeroPeers;
+      else if (consumerBlocks >= nonzeroPeers) {
+        const auto remainingBlocks = consumerBlocks - nonzeroPeers;
         int localBlocks = 0;
         for (int peer = laneId; peer < worldI; peer += WARP_SIZE) {
           const auto peerBytes = sizes[peer];
           if (peerBytes > 0) {
             const auto weightedBlocks = static_cast<size_t>(remainingBlocks) * peerBytes;
-            const auto extraBlocks = static_cast<int>(weightedBlocks / *totalBytes);
+            const auto extraBlocks = static_cast<int>(weightedBlocks / totalBytes);
             const auto peerBlocks = 1 + extraBlocks;
             localBlocks += peerBlocks;
             blockCounts[peer] = peerBlocks;
-            remainders[peer] = weightedBlocks - static_cast<size_t>(extraBlocks) * *totalBytes;
+            remainders[peer] = weightedBlocks - static_cast<size_t>(extraBlocks) * totalBytes;
           }
         }
-        const auto assignedBlocks = IntReduce(*intReduceStorage).Sum(localBlocks);
+        const auto assignedBlocks = sum(localBlocks);
         __syncwarp();
         for (int leftover = consumerBlocks - assignedBlocks; !laneId && leftover > 0; --leftover) {
           int bestPeer = -1;
@@ -183,13 +169,7 @@ namespace purlin {
       }
 
       __syncwarp();
-      for (int peerIdx = laneId; peerIdx < worldI; peerIdx += WARP_SIZE) {
-        int blockOffset = 0;
-        for (int peer = 0; peer < peerIdx; ++peer) {
-          blockOffset += blockCounts[peer];
-        }
-        blockOffsets[peerIdx] = blockOffset;
-      }
+      prefixSum(blockCounts, blockOffsets, worldI);
     }
     __syncthreads();
 
@@ -244,67 +224,6 @@ namespace purlin {
   __device__ __forceinline__
   constexpr auto partition(const size_t& bytes, const int& bIdx) {
     return partition<AlignmentBytes>(bytes, blocks, bIdx);
-  }
-
-  // Scratch bytes prefixSum requires in its workspace argument.
-  template<int threads>
-  __host__ __device__ __forceinline__
-  constexpr size_t prefixSumScratchBytes() {
-    if constexpr (MAX_RANKS_PER_DOMAIN > WARP_SIZE) {
-      using BlockScan = cub::BlockScan<size_t, threads, cub::BLOCK_SCAN_WARP_SCANS>;
-      return sizeof(typename BlockScan::TempStorage);
-    } else {
-      return sizeof(typename cub::WarpScan<size_t>::TempStorage);
-    }
-  }
-
-  // Callers must synchronize the block before other threads read the offsets
-  // or reuse the scan workspace, including for a subsequent prefixSum call.
-  template<int threads>
-  __device__ __forceinline__
-  auto prefixSum(const size_t* __restrict__ const& inputs,
-    size_t* __restrict__ const& offsets,
-    cuda::std::byte* __restrict__ const& workspace,
-    const int& n) {
-    if constexpr (MAX_RANKS_PER_DOMAIN > WARP_SIZE) {
-      constexpr int elems = cuda::ceil_div(MAX_RANKS_PER_DOMAIN, threads);
-      static_assert(elems <= 8);
-      using BlockScan = cub::BlockScan<size_t, threads, cub::BLOCK_SCAN_WARP_SCANS>;
-      auto* __restrict__ scanStorage = reinterpret_cast<typename BlockScan::TempStorage*>(workspace);
-      size_t vals[elems];
-      purlin::static_for<elems>([&](auto i) {
-        const auto idx = i * threads + threadIdx.x;
-        if (idx < n) {
-          vals[i] = inputs[idx];
-        }
-        else {
-          vals[i] = 0;
-        }
-      });
-      BlockScan(*scanStorage).ExclusiveSum(vals, vals);
-      purlin::static_for<elems>([&](auto i) {
-        const auto idx = i * threads + threadIdx.x;
-        if (idx < n) {
-          offsets[idx] = vals[i];
-        }
-      });
-    }
-    else {
-      const auto warpId = threadIdx.x / WARP_SIZE;
-      const auto laneId = cuda::ptx::get_sreg_laneid();
-      if (warpId == 0) {
-        using WarpScan = cub::WarpScan<size_t>;
-        auto* __restrict__ scanStorage = reinterpret_cast<typename WarpScan::TempStorage*>(workspace);
-        size_t val = 0;
-        if (laneId < n) {
-          val = inputs[laneId];
-        }
-        WarpScan(*scanStorage).ExclusiveSum(val, val);
-        if (laneId < n) {
-          offsets[laneId] = val;
-        }
-      }
-    }
   }
 }
 #endif //PURLIN_PARTITION_CUH

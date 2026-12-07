@@ -7,6 +7,15 @@
 #include "codesign.cuh"
 
 namespace purlin::A2A {
+  template<typename PurlinAtom, typename TPolicy>
+  consteval int smemBytes(DataLayout layout) {
+    if constexpr (regimeOf<TPolicy> == Regime::latency) {
+      return peerTableBytes(isVariable(layout) ? 4 : 0);
+    } else {
+      return PurlinAtom::COPY_PIPELINE_SMEM_BYTES + peerTableBytes(isVariable(layout) ? 3 : 0);
+    }
+  }
+
   template<typename PurlinAtom>
   __host__ __forceinline__
   constexpr auto getBlocks(const size_t& bytes, const int& putBlocks, const int& maxBlocks, const int& world,
@@ -65,7 +74,7 @@ namespace purlin {
     DataLayout InputLayout,
     typename PurlinAtom,
     typename TPolicy,
-    size_t SmemSize
+    size_t SmemSize = A2A::smemBytes<PurlinAtom, TPolicy>(InputLayout)
   >
   __host__ __forceinline__
   void launchAll2AllKernel(const cuda::std::byte* __restrict__ const& src,
@@ -111,8 +120,7 @@ namespace purlin {
     }
     const auto blocks = A2A::getBlocks<PurlinAtom>(
       dispatchBytes, putBlocks, maxConsumerBlocks, ctx.world, actualWorld, consumerFloor);
-    constexpr auto kS = copySmemBytes<PurlinAtom>();
-    launchAll2AllKernel<InputLayout, PurlinAtom, TPolicy, kS>
+    launchAll2AllKernel<InputLayout, PurlinAtom, TPolicy>
       (src, dst, bytes, inSplits, outSplits, ctx, blocks, stream);
   }
 
@@ -143,8 +151,7 @@ namespace purlin {
         using PurlinAtomLR = Atom<NArch, LRConfig>;
         const int peers = static_cast<int>(ctx.world);
         const int blocks = getLRCopyBlocks<PurlinAtomLR::THREADS>(bytes, bytes * peers, peers);
-        constexpr auto kS = copySmemBytes<PurlinAtomLR, Regime::latency>();
-        launchAll2AllKernel<InputLayout, PurlinAtomLR, CollectiveConfigLR, kS>
+        launchAll2AllKernel<InputLayout, PurlinAtomLR, CollectiveConfigLR>
           (src, dst, bytes, inSplits, outSplits, ctx, blocks, stream);
         return;
       }

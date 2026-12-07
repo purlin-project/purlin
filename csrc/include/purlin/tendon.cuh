@@ -15,6 +15,21 @@
 #include "cuda/__iterator/transform_iterator.h"
 
 namespace purlin {
+  template<int arch, ReduceOp ro>
+    requires (arch >= 800)
+  struct WarpReduce<arch, ro> : WarpReduce<700, ro> {
+    using WarpReduce<700, ro>::operator();
+
+    template<typename T>
+      requires (cuda::std::is_same_v<T, int> || cuda::std::is_same_v<T, unsigned int>)
+    __device__ __forceinline__
+    T operator()(T value) const {
+      if constexpr (ro == ReduceOp::add) return __reduce_add_sync(0xffffffff, value);
+      else if constexpr (ro == ReduceOp::min) return __reduce_min_sync(0xffffffff, value);
+      else return __reduce_max_sync(0xffffffff, value);
+    }
+  };
+
   template <typename Element>
   __device__ __forceinline__
   void cpAsync(Element* __restrict__ const& smem_ptr, const Element* __restrict__ const& gmem_ptr) {

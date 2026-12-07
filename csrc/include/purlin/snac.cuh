@@ -204,15 +204,6 @@ namespace purlin {
   consteval int snacSmemBytes() {
     return cuda::std::max(copySmemBytes<PurlinAtom, regime>(), redSmemBytes<PurlinAtom, regime>());
   }
-  // The (scatteredV -> transposedV) latency path needs four per-peer arrays:
-  // output offsets and sizes, and input offsets and sizes.
-  // Prefix-sum scratch follows. Reductions use fewer arrays, so this covers both.
-  template<typename PurlinAtom>
-  consteval int lrStateBytes() {
-    constexpr int peerArrays = 4;
-    return static_cast<int>(peerArrays * MAX_RANKS_PER_DOMAIN * sizeof(size_t) +
-      prefixSumScratchBytes<PurlinAtom::THREADS>());
-  }
 
   template<
     typename PurlinAtom,
@@ -397,7 +388,7 @@ namespace purlin {
           // The local slice sends no staging signal, so we rotate to the last slot and assign zero weight
           shiftedSizes[i] = i == ctx.world - 1 ? 0 : splits[(i + ctx.rank + 1) % ctx.world];
         }
-        prefixSum<PurlinAtom::THREADS>(splits, offsets, workspace, ctx.world);
+        prefixSum(splits, offsets, ctx.world);
       }
       __syncthreads();
       static_assert(!variable || PurlinAtom::COPY_PIPELINE_SMEM_BYTES >= WEIGHTED_PEER_BLOCK_STATE_BYTES);
@@ -407,7 +398,7 @@ namespace purlin {
         maxStream >= TPolicy::WEIGHTED_MAPPING_MIN_BYTES &&
         isSkewed(out ? ctx.vState.totalOutBytes : ctx.vState.totalBytes, maxStream, ctx.world_l);
       auto peerBlock = skewed
-                         ? mapWeightedPeerBlock(idx, blockCount, shiftedSizes, workspace, ctx.world)
+                         ? mapWeightedPeerBlock<PurlinAtom::NARCH>(idx, blockCount, shiftedSizes, workspace, ctx.world)
                          : mapPeerBlock(idx, blockCount / ctx.actualWorld, ctx.rank, ctx.world);
       peerBlock.peer = skewed ? (peerBlock.peer + ctx.rank + 1) % ctx.world : peerBlock.peer;
       return ScatterMap{
@@ -490,9 +481,8 @@ namespace purlin {
         auto *inOffsets = reinterpret_cast<size_t *>(workspace + PurlinAtom::COPY_PIPELINE_SMEM_BYTES) +
                           MAX_RANKS_PER_DOMAIN;
         auto *outOffsets = inOffsets + MAX_RANKS_PER_DOMAIN;
-        prefixSum<PurlinAtom::THREADS>(inSizes, inOffsets, workspace, ctx.world);
-        __syncthreads(); // The next scan reuses the same workspace.
-        prefixSum<PurlinAtom::THREADS>(sizes, outOffsets, workspace, ctx.world);
+        prefixSum(inSizes, inOffsets, ctx.world);
+        prefixSum(sizes, outOffsets, ctx.world);
         __syncthreads();
         const auto lBIdx = bIdx - stagingBlocks;
         const auto *__restrict__ srcP = src + inOffsets[ctx.rank];
@@ -605,11 +595,11 @@ namespace purlin {
           for (int i = static_cast<int>(threadIdx.x); i < ctx.world; i += PurlinAtom::THREADS) {
             sizesP[i] = sizes[i];
           }
-          prefixSum<PurlinAtom::THREADS>(sizes, offsets, workspace, ctx.world);
+          prefixSum(sizes, offsets, ctx.world);
           __syncthreads();
         }
         const auto peerBlock = skewed
-                                 ? mapWeightedPeerBlock(cBIdx, consumerBlocks, sizesP, workspace, ctx.world)
+                                 ? mapWeightedPeerBlock<PurlinAtom::NARCH>(cBIdx, consumerBlocks, sizesP, workspace, ctx.world)
                                  : mapPeerBlock(cBIdx, consumerBlocks / ctx.world);
         const auto peerBytes = variable ? sizesP[peerBlock.peer] : bytes;
         const auto offset = variable ? offsets[peerBlock.peer] : bytes * peerBlock.peer;
@@ -773,15 +763,16 @@ namespace purlin {
           __syncthreads();
           const auto uniformPeerBlock = inputLayout == DataLayout::packed ? mapPeerBlock(bIdx, PUT_BLOCKS)
           : mapPeerBlockUneven(bIdx, PUT_BLOCKS, ctx.world);
-          const auto peerBlock = inputLayout == DataLayout::scatteredV ?
-          (isSkewed(ctx.vState.totalBytes, ctx.vState.maxBytes, ctx.world_l) ?
-            mapWeightedPeerBlock(bIdx, PUT_BLOCKS, sizesP, workspace, ctx.world) : uniformPeerBlock) : uniformPeerBlock;
+          const bool skewed = inputLayout == DataLayout::scatteredV &&
+            isSkewed(ctx.vState.totalBytes, ctx.vState.maxBytes, ctx.world_l);
+          const auto peerBlock = skewed ?
+            mapWeightedPeerBlock<PurlinAtom::NARCH>(bIdx, PUT_BLOCKS, sizesP, workspace, ctx.world) : uniformPeerBlock;
           const auto peer = inputLayout == DataLayout::packed ? 0 : peerBlock.peer;
           const auto intraBIdx = inputLayout == DataLayout::packed ? bIdx : peerBlock.intraIdx;
           const auto blockSetSize = inputLayout == DataLayout::packed ? PUT_BLOCKS : peerBlock.blockSetSize;
           const auto putBytes = inputLayout == DataLayout::scatteredV ? sizesP[peer] : bytes;
           if constexpr (inputLayout == DataLayout::scatteredV) {
-            prefixSum<PurlinAtom::THREADS>(sizesP, offsets, workspace, ctx.world);
+            prefixSum(sizesP, offsets, ctx.world);
             __syncthreads();
           }
           const auto intraOffset = inputLayout == DataLayout::scatteredV ? offsets[peer]
@@ -1159,8 +1150,8 @@ namespace purlin {
     static constexpr bool CAN_TAIL = op == ConsumeOp::copy;
     static_assert(seam == Seam::none || (seam == Seam::head ? CAN_HEAD : CAN_TAIL),
       "this SNAC's consume has no hooks for the requested seam");
-    static_assert(COLLECTIVE_STATE_BYTES >= lrStateBytes<PurlinAtom>(),
-      "the collective state region must hold the latency protocol's per-peer arrays and scan scratch");
+    static_assert(COLLECTIVE_STATE_BYTES >= 4 * MAX_RANKS_PER_DOMAIN * sizeof(size_t),
+      "the collective state region must hold the latency protocol's per-peer arrays");
 
     template<typename Element = void, typename BT = int>
     __device__ __forceinline__
@@ -1387,7 +1378,6 @@ namespace purlin {
           auto* sizes = offsets + MAX_RANKS_PER_DOMAIN;
           auto* inSizes = sizes + MAX_RANKS_PER_DOMAIN;
           auto* inOffsets = inSizes + MAX_RANKS_PER_DOMAIN;
-          auto* scanWorkspace = reinterpret_cast<cuda::std::byte*>(transposedV ? inOffsets + MAX_RANKS_PER_DOMAIN : inSizes);
           packets.sizes = sizes;
           packets.offsets = offsets;
           if constexpr (transposedV) {
@@ -1398,10 +1388,9 @@ namespace purlin {
             sizes[peer] = args.sizes[peer];
             if constexpr (transposedV) inSizes[peer] = args.inSizes[peer];
           });
-          prefixSum<PurlinAtom::THREADS>(args.sizes, offsets, scanWorkspace, ctx.world);
+          prefixSum(args.sizes, offsets, ctx.world);
           if constexpr (transposedV) {
-            __syncthreads();
-            prefixSum<PurlinAtom::THREADS>(args.inSizes, inOffsets, scanWorkspace, ctx.world);
+            prefixSum(args.inSizes, inOffsets, ctx.world);
           }
           __syncthreads();
         }

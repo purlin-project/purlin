@@ -6,6 +6,16 @@
 #include "telemetry.cuh"
 #include "codesign.cuh"
 namespace purlin::AG {
+  template<typename PurlinAtom, typename TPolicy>
+  consteval int smemBytes(DataLayout layout) {
+    if constexpr (regimeOf<TPolicy> == Regime::latency) {
+      return peerTableBytes(isVariable(layout) ? 2 : 0);
+    } else {
+      const int tables = isVariable(layout) ? 2 : TPolicy::COLLECTIVE_TYPE == CollectiveType::chunked;
+      return PurlinAtom::COPY_PIPELINE_SMEM_BYTES + peerTableBytes(tables);
+    }
+  }
+
   template<typename PurlinAtom>
   __host__ __forceinline__
   constexpr auto getBlocks(const size_t& bytes, const int& putBlocks, const int& maxBlocks, const int& world) {
@@ -50,7 +60,8 @@ namespace purlin {
     }
   }
 
-  template<DataLayout InputLayout, typename PurlinAtom, typename TPolicy, size_t SmemSize>
+  template<DataLayout InputLayout, typename PurlinAtom, typename TPolicy,
+    size_t SmemSize = AG::smemBytes<PurlinAtom, TPolicy>(InputLayout)>
   __host__ __forceinline__
   void launchAllGatherKernel(const cuda::std::byte* __restrict__ const& src,
     cuda::std::byte* __restrict__ const& dst, const size_t& bytes, const Context& ctx,
@@ -71,10 +82,9 @@ namespace purlin {
   void launchAllGatherThroughput(const cuda::std::byte* __restrict__ const& src,
     cuda::std::byte* __restrict__ const& dst, const size_t& bytes, const size_t& dispatchBytes,
     const Context& ctx, const size_t* __restrict__ sizes, const int& maxConsumerBlocks, cudaStream_t stream) {
-    constexpr auto kS = copySmemBytes<PurlinAtom>();
     constexpr auto putBlocks = TPolicy::PUT_BLOCKS;
     const auto blocks = AG::getBlocks<PurlinAtom>(dispatchBytes, putBlocks, maxConsumerBlocks, ctx.world);
-    launchAllGatherKernel<InputLayout, PurlinAtom, TPolicy, kS>
+    launchAllGatherKernel<InputLayout, PurlinAtom, TPolicy>
       (src, dst, bytes, ctx, sizes, blocks, stream);
   }
 
@@ -107,8 +117,7 @@ namespace purlin {
       const size_t copyBytes = totalBytes - (inPlace ? bytes : 0);
       const int peers = static_cast<int>(ctx.world) - static_cast<int>(inPlace);
       const int blocks = getLRCopyBlocks<PurlinAtomLR::THREADS>(dispatchBytes, cuda::std::max(bytes, copyBytes), peers);
-      constexpr auto kS = copySmemBytes<PurlinAtomLR, Regime::latency>();
-      launchAllGatherKernel<InputLayout, PurlinAtomLR, CollectiveConfigLR, kS>
+      launchAllGatherKernel<InputLayout, PurlinAtomLR, CollectiveConfigLR>
         (src, dst, bytes, ctx, sizes, blocks, stream);
       return;
     }

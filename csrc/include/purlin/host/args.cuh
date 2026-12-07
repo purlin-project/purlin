@@ -1,5 +1,6 @@
 #ifndef PURLIN_ARGS_CUH
 #define PURLIN_ARGS_CUH
+#include <cuda/std/algorithm>
 #include <mutex>
 #include <stdexcept>
 #if !defined(CHECK_CUDA)
@@ -25,6 +26,26 @@ namespace purlin {
     const cuda::fast_mod_div<long int> blocks;
     const int headBlocks = 0;
   };
+
+  consteval int peerTableBytes(int tables) {
+    return tables * MAX_RANKS_PER_DOMAIN * sizeof(size_t);
+  }
+
+  template<typename PurlinAtom, typename TPolicy>
+  consteval int stagedReductionSmemBytes(DataLayout layout, Seam seam = Seam::none) {
+    constexpr bool chunked = TPolicy::COLLECTIVE_TYPE == CollectiveType::chunked;
+    const int copyTables = chunked ? 1 + isVariable(layout) : 0;
+    int reduceTables = 2;
+    if constexpr (chunked) {
+      if (TPolicy::STAGING_MODE == StagingMode::cyclic && seam != Seam::head) {
+        reduceTables = 4;
+      } else if constexpr (PurlinAtom::BaseConfig::MEMTYPE == MemType::unicast) {
+        reduceTables = 3;
+      }
+    }
+    return cuda::std::max(PurlinAtom::COPY_PIPELINE_SMEM_BYTES + peerTableBytes(copyTables),
+      PurlinAtom::RED_PIPELINE_SMEM_BYTES + peerTableBytes(reduceTables));
+  }
 
   template<int threads, int cap = MAX_NUM_CTAS>
   __host__ __forceinline__
@@ -98,10 +119,12 @@ namespace purlin {
   template <auto Kernel, int smem>
   __host__ __forceinline__
   void ensureOptIn() {
-    static std::once_flag flag;
-    std::call_once(flag, [] {
-      CHECK_CUDA(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    });
+    if constexpr (smem > 0) {
+      static std::once_flag flag;
+      std::call_once(flag, [] {
+        CHECK_CUDA(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      });
+    }
   }
 }
 #endif // PURLIN_ARGS_CUH

@@ -46,7 +46,6 @@ namespace purlin {
     } else {
       blocks = getLRBlocks<threads>(bytes);
     }
-    constexpr auto kS = 0;
     const Args kArgs{
       .src = src,
       .dst = dst,
@@ -55,7 +54,7 @@ namespace purlin {
       .headBlocks = headBlocks
     };
     allReduceKernel<PurlinAtom, Element, CollectiveConfigLR, path, ro>
-      <<<blocks, PurlinAtom::THREADS, kS, stream>>>(kArgs, ctx);
+      <<<blocks, PurlinAtom::THREADS, 0, stream>>>(kArgs, ctx);
   }
 
   template<typename PurlinAtom, typename Element, typename TPolicy, AllReducePath path,
@@ -64,7 +63,8 @@ namespace purlin {
   void launchAllReduceThroughput(const cuda::std::byte* __restrict__ const& src,
     cuda::std::byte* __restrict__ const& dst, const size_t& bytes, const Context& ctx,
     const int& gatherBlocks, const int& maxReduceBlocks, cudaStream_t stream) {
-    constexpr auto kS = snacSmemBytes<PurlinAtom>();
+    constexpr auto seam = path == AllReducePath::composed ? Seam::head : Seam::none;
+    constexpr auto kS = stagedReductionSmemBytes<PurlinAtom, TPolicy>(DataLayout::packed, seam);
     constexpr auto putBlocks = TPolicy::PUT_BLOCKS;
     const auto blocks = getTRBlocks<PurlinAtom>(
       bytes, putBlocks + gatherBlocks, maxReduceBlocks, ctx.world);

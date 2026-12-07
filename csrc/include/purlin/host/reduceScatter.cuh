@@ -55,7 +55,7 @@ namespace purlin {
   void rst(const cuda::std::byte* __restrict__ const& src,
     cuda::std::byte* __restrict__ const& dst, const size_t& bytes, const Context& ctx,
     const size_t* __restrict__ sizes, const int& maxReduceBlocks, cudaStream_t stream) {
-    constexpr auto kS = snacSmemBytes<PurlinAtom>();
+    constexpr auto kS = stagedReductionSmemBytes<PurlinAtom, TPolicy>(InputLayout);
     constexpr auto putBlocks = TPolicy::PUT_BLOCKS;
     const auto blocks = getTRBlocks<PurlinAtom>(bytes, putBlocks, maxReduceBlocks, ctx.world);
     launchReduceScatterKernel<InputLayout, PurlinAtom, Element, TPolicy, kS, ro>
@@ -88,7 +88,7 @@ namespace purlin {
       >;
       using PurlinAtomLR = Atom<NArch, LRConfig>;
       const auto blocks = getLRBlocks<PurlinAtomLR::THREADS>(dispatchBytes);
-      constexpr auto kS = redSmemBytes<PurlinAtomLR, Regime::latency>();
+      constexpr auto kS = peerTableBytes(isVariable(InputLayout) ? 2 : 0);
       launchReduceScatterKernel<InputLayout, PurlinAtomLR, Element, CollectiveConfigLR, kS, ro>
         (src, dst, bytes, ctx, sizes, blocks, stream);
       return;
