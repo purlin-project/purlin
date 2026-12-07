@@ -48,8 +48,7 @@ using DataType = __half;
 // 2MiB -> 4MiB <= globalBytes <= 16MiB
 // 4MiB -> 32MiB <= globalBytes <= 128MiB
 constexpr size_t CHUNK_SIZE = 2 * 1024 * 1024;
-constexpr int CHUNKED_PUT_BLOCKS = 32;
-constexpr int NON_CHUNKED_PUT_BLOCKS = 32;
+constexpr int PUT_BLOCKS = 32;
 constexpr int LATENCY_THRESHOLD = 512UL * 1024UL;
 template<typename PurlinAtom, typename Element, typename TPolicy>
 __launch_bounds__(PurlinAtom::THREADS, 1)
@@ -90,9 +89,6 @@ void rsHost(const bench::KernelOptions& options) {
   const auto& prop = runtime.deviceProperties;
   auto& ctx = runtime.context;
   const auto num_sms = prop.multiProcessorCount;
-  if (CHUNKED_PUT_BLOCKS % world != 0) {
-    throw std::runtime_error("put blocks: " + std::to_string(CHUNKED_PUT_BLOCKS) + " must be a multiple of world");
-  }
   if (rank == 0) {
     printf("world,localBytes,globalBytes,datatype,purlin(ms),purlin(GB/s),error_vs_oracle(%%),"
            "nArch,GPUName,threads,pipeStages,stageExtent,unrollFactor,worldUnroll,"
@@ -100,23 +96,14 @@ void rsHost(const bench::KernelOptions& options) {
   }
   using PurlinAtomLR = purlin::Atom<nArch, LRConfig>;
   using PurlinAtomTR = purlin::Atom<nArch, TRConfig>;
-  using nonChunkedConfig = purlin::CollectiveConfig<
-    purlin::CollectiveType::nonChunked,
-    NON_CHUNKED_PUT_BLOCKS,
-    purlin::UNUSED,
-    CHUNK_SIZE
-  >;
-  using chunkedConfig = purlin::CollectiveConfig<
-    purlin::CollectiveType::chunked,
-    CHUNKED_PUT_BLOCKS,
-    purlin::UNUSED,
-    CHUNK_SIZE
-  >;
-  constexpr auto layout = purlin::DataLayout::scattered;
-  constexpr auto nonChunkedSmem = purlin::stagedReductionSmemBytes<PurlinAtomTR, nonChunkedConfig>(layout);
-  constexpr auto chunkedSmem = purlin::stagedReductionSmemBytes<PurlinAtomTR, chunkedConfig>(layout);
-  bench::configureKernel(reduceScatter<PurlinAtomTR, DataType, nonChunkedConfig>, nonChunkedSmem, prop);
-  bench::configureKernel(reduceScatter<PurlinAtomTR, DataType, chunkedConfig>, chunkedSmem, prop);
+  using Resident = purlin::CollectiveConfig<PUT_BLOCKS, purlin::UNUSED, CHUNK_SIZE>;
+  using Cyclic = purlin::CollectiveConfig<PUT_BLOCKS, purlin::UNUSED, CHUNK_SIZE, 0, purlin::StagingMode::cyclic>;
+  constexpr auto smem = purlin::reductionSmemBytes<PurlinAtomTR>;
+  const auto configure = [&]<typename Policy> {
+    bench::configureKernel(reduceScatter<PurlinAtomTR, DataType, Policy>, smem, prop);
+  };
+  configure.template operator()<Resident>();
+  configure.template operator()<Cyclic>();
   const auto CTAsUpperLR = cuda::std::min(64U, cuda::std::bit_floor(static_cast<uint32_t>(num_sms)));
 
   const size_t maximumElements = options.maxBytes / sizeof(DataType);
@@ -139,26 +126,14 @@ void rsHost(const bench::KernelOptions& options) {
     bench::fillRandomReduceScatterReferenceSources(referenceSources.get(),
       elements, seed, world, rank, stream, predictable);
     bench::computeReductionReference(referenceSources.get(), reference.get(), elements, world, stream);
-    const auto isLR = getRedRegime(bytes, world) == purlin::Regime::latency;
-    const auto putBlocks = bytes <= CHUNK_SIZE ? nonChunkedConfig::PUT_BLOCKS : chunkedConfig::PUT_BLOCKS;
-    const auto maxReduceBlocks = cuda::std::min(static_cast<uint32_t>(options.maxBlocks),
-    cuda::std::bit_floor(static_cast<uint32_t>(num_sms - putBlocks)));
+    const auto isLR = getRedRegime(bytes, world) == purlin::Regime::latency && bytes <= ctx.packetStride / 2;
     size_t blocks = 0;
     if (isLR) {
       blocks = cuda::std::min(cuda::ceil_div(bytes, PurlinAtomLR::THREADS*sizeof(purlin::LRP::RT)),
         static_cast<size_t>(CTAsUpperLR));
     }
     else {
-      auto blocksNeeded = cuda::std::min(bytes / PurlinAtomTR::RED_PIPELINE_BYTES,
-        bytes / (world * PurlinAtomTR::STAGE_BYTES));
-      blocksNeeded = static_cast<int>(min(blocksNeeded,static_cast<size_t>(maxReduceBlocks)));
-      blocks = putBlocks + blocksNeeded;
-      if (blocksNeeded < 1) {
-        // non-pipelined path
-        blocks = putBlocks + cuda::std::min(cuda::ceil_div(bytes / world,
-          static_cast<size_t>(PurlinAtomTR::THREADS*PurlinAtomTR::BaseConfig::ALIGNMENT_BYTES)),
-          static_cast<size_t>(maxReduceBlocks));
-      }
+      blocks = purlin::getTRBlocks<PurlinAtomTR>(bytes, PUT_BLOCKS, options.maxBlocks);
     }
     const Args kArgs{
       .src = sourceBytes,
@@ -170,13 +145,13 @@ void rsHost(const bench::KernelOptions& options) {
       if (isLR) {
         reduceScatter<PurlinAtomLR, DataType, purlin::CollectiveConfigLR>
           <<<blocks, PurlinAtomLR::THREADS, 0, stream>>>(kArgs, ctx);
-      } else if (bytes <= CHUNK_SIZE) {
-        reduceScatter<PurlinAtomTR, DataType, nonChunkedConfig>
-          <<<blocks, PurlinAtomTR::THREADS, nonChunkedSmem, stream>>>(kArgs, ctx);
-      } else {
-        reduceScatter<PurlinAtomTR, DataType, chunkedConfig>
-          <<<blocks, PurlinAtomTR::THREADS, chunkedSmem, stream>>>(kArgs, ctx);
+        return;
       }
+      const auto launch = [&]<typename Policy> {
+        reduceScatter<PurlinAtomTR, DataType, Policy><<<blocks, PurlinAtomTR::THREADS, smem, stream>>>(kArgs, ctx);
+      };
+      if (bytes * world > ctx.stagingTRSize) launch.template operator()<Cyclic>();
+      else launch.template operator()<Resident>();
     };
     operation();
     CHECK_CUDA(cudaGetLastError());
@@ -193,8 +168,8 @@ void rsHost(const bench::KernelOptions& options) {
         isLR ? "N/A" : std::to_string(unrollFactor).c_str(),
         worldUnroll,
         num_sms,
-        isLR ? "N/A" : std::to_string(putBlocks).c_str(),
-        isLR ? "N/A" : std::to_string(blocks - putBlocks).c_str(),
+        isLR ? "N/A" : std::to_string(PUT_BLOCKS).c_str(),
+        isLR ? "N/A" : std::to_string(blocks - PUT_BLOCKS).c_str(),
         static_cast<int>(blocks),
         isLR ? "N/A" : std::to_string(CHUNK_SIZE / (1024UL * 1024)).c_str(),
         bench::effectiveWarmup(options.graphLaunches, options.runs, options.warmup),

@@ -25,9 +25,9 @@ namespace purlin {
     // rank r has drained from p's staging.
     uint64_t** consumedSignals = nullptr; // [world], symmetric
     uint64_t* epochs = nullptr; // [MAX_NUM_CTAS]
-    uint32_t* putCounter = nullptr; // [world, maxChunks]
+    uint32_t* putCounter = nullptr; // [maxChunks]
     uint32_t* redCounter = nullptr; // [maxChunks]
-    uint32_t* consumedCounter = nullptr; // [world, maxChunks]
+    uint32_t* consumedCounter = nullptr; // [maxChunks]
     size_t stagingTRSize = 0;
     size_t packetStride = 0;
     /*state for variable length collectives*/
@@ -36,11 +36,7 @@ namespace purlin {
     VState vState;
     /**************************************/
     cuda::fast_mod_div<int, true> world{2}; // must be > 1
-    cuda::fast_mod_div<int> actualWorld{1};
     cuda::fast_mod_div<size_t, true> world_l{2}; // API compatibility
-    int stagingBlocks = 1;
-    // Chunk slots per cyclic window
-    cuda::fast_mod_div<int> cyclicSlots{1};
     int rank = 0;
     static_assert(cuda::std::is_trivially_copyable_v<cuda::fast_mod_div<int>>);
   };

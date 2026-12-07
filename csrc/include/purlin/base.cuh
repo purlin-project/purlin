@@ -14,8 +14,6 @@
 #include "packet.cuh"
 
 namespace purlin {
-  // Deterministic uses rank-ordered unicast accumulation, even when multicast
-  // is available. Non-deterministic permits multimem without an ordering guarantee.
   enum class ReductionMode {
     nonDeterministic = 0,
     deterministic = 1
@@ -35,10 +33,6 @@ namespace purlin {
     fp8E5M2 = 3,
     fp32 = 4
   };
-  enum class CollectiveType {
-    chunked,
-    nonChunked
-  };
   // Select how a payload uses the staging buffer. Resident payloads fit within
   // one half of the buffer. Larger cyclic payloads reuse a fixed set of chunk
   // slots and wait for consumers before overwriting a slot.
@@ -51,51 +45,16 @@ namespace purlin {
     unicast
   };
   static constexpr size_t LAT_THRESHOLD_DEFAULT = 0;
-  template<
-    CollectiveType ct,
-    int putBlocks,
-    int gatherBlocks,
-    size_t chunkSize,
-    int localPutBlocks = 8,
-    size_t latencyThreshold = LAT_THRESHOLD_DEFAULT,
-    StagingMode stagingMode = StagingMode::resident,
-    size_t perStreamThreshold = 0,
-    size_t cyclicStreamChunk = 0,
-    size_t weightedMappingMinBytes = 0
-  >
+  template<int putBlocks, int gatherBlocks, size_t chunkSize,
+    size_t latencyThreshold = LAT_THRESHOLD_DEFAULT, StagingMode stagingMode = StagingMode::resident>
   struct CollectiveConfig {
+    static_assert(putBlocks > 0 && chunkSize > 0);
     static constexpr int PUT_BLOCKS = putBlocks;
-    static constexpr int LOCAL_PUT_BLOCKS = localPutBlocks;
     static constexpr int GATHER_BLOCKS = gatherBlocks;
     static constexpr size_t CHUNK_SIZE = chunkSize;
     static constexpr size_t LATENCY_THRESHOLD = latencyThreshold;
-    static constexpr CollectiveType COLLECTIVE_TYPE = ct;
     static constexpr StagingMode STAGING_MODE = stagingMode;
-    // (scattered->transposed) selects a protocol for each stream. Streams up to this size use
-    // packets that carry completion flags through the latency buffer.
-    static constexpr size_t PER_STREAM_THRESHOLD = perStreamThreshold;
-    // A (scattered->transposed) stream larger than its staging window cycles through the
-    // window in slots of this size instead of CHUNK_SIZE. Set this to 0 to use
-    // CHUNK_SIZE for every stream.
-    static constexpr size_t CYCLIC_STREAM_CHUNK = cyclicStreamChunk;
-    // (scattered->transposed) divides its blocks among skewed streams in proportion to their
-    // sizes only once the largest stream reaches this size. Below it every
-    // stream gets the same number of blocks.
-    static constexpr size_t WEIGHTED_MAPPING_MIN_BYTES = weightedMappingMinBytes;
     static constexpr Regime REGIME = Regime::throughput;
-    static_assert(stagingMode == StagingMode::resident || ct == CollectiveType::chunked);
-    static_assert(perStreamThreshold == 0 || ct == CollectiveType::chunked);
-    static_assert(2 * perStreamThreshold <= PACKET_EPOCH_BYTES);
-    static_assert(perStreamThreshold % 16 == 0);
-    // Both slot sizes divide the same window.
-    static_assert(cyclicStreamChunk == 0 ||
-      (cyclicStreamChunk > chunkSize && cyclicStreamChunk % chunkSize == 0));
-  };
-  // The same configuration with CYCLIC_STREAM_CHUNK as its chunk size.
-  template<typename TPolicy>
-  struct CyclicStreamConfig : TPolicy {
-    static constexpr size_t CHUNK_SIZE = TPolicy::CYCLIC_STREAM_CHUNK;
-    static constexpr size_t CYCLIC_STREAM_CHUNK = 0;
   };
   // This sentinel configuration selects the fused latency protocol.
   using CollectiveConfigLR = void;
@@ -283,6 +242,18 @@ namespace purlin {
   struct CopyArgs {
     __device__ auto access(int row) = delete;
   };
+
+  template<typename Args>
+  struct JaggedCopyArgs {
+    static constexpr bool JAGGED = true;
+    Args operand;
+    const int* vectors;  // This CTA's count of ALIGNMENT_BYTES vectors per shard.
+    int logicalStages;   // Last live interleaved stage plus one, or zero for an empty batch.
+  };
+
+  template<typename Args>
+  inline constexpr bool isJaggedCopy = requires { requires Args::JAGGED; };
+
   struct SingleCopyArgs : CopyArgs {
     cuda::std::byte* const address;
     const size_t stride;
@@ -314,6 +285,9 @@ namespace purlin {
     auto advance(const auto index) const {
       return addresses[index] + byteOffset;
     }
+
+    __device__ __forceinline__
+    auto operator[](int peer) const { return advance(peer); }
   };
 
   template<typename Pointer>
@@ -333,7 +307,9 @@ namespace purlin {
   template<typename Pointer, typename Args>
   __device__ __forceinline__
   static decltype(auto) asCopyArgs(const Args& args) {
-    if constexpr (cuda::std::is_base_of_v<CopyArgs, Args>) {
+    if constexpr (isJaggedCopy<Args> && requires { args.operand; }) {
+      return asCopyArgs<Pointer>(args.operand);
+    } else if constexpr (cuda::std::is_base_of_v<CopyArgs, Args> || isJaggedCopy<Args>) {
       return (args);
     } else {
       return PointerCopyArgs<Pointer>{.address = args};

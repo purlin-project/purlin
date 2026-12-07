@@ -1,7 +1,5 @@
 #ifndef PURLIN_REDUCESCATTER_CUH
 #define PURLIN_REDUCESCATTER_CUH
-#include <stdexcept>
-
 #include "args.cuh"
 #include "reduction.cuh"
 #include "telemetry.cuh"
@@ -54,10 +52,10 @@ namespace purlin {
   __host__ __forceinline__
   void rst(const cuda::std::byte* __restrict__ const& src,
     cuda::std::byte* __restrict__ const& dst, const size_t& bytes, const Context& ctx,
-    const size_t* __restrict__ sizes, const int& maxReduceBlocks, cudaStream_t stream) {
-    constexpr auto kS = stagedReductionSmemBytes<PurlinAtom, TPolicy>(InputLayout);
+    const size_t* __restrict__ sizes, cudaStream_t stream) {
+    constexpr auto kS = reductionSmemBytes<PurlinAtom>;
     constexpr auto putBlocks = TPolicy::PUT_BLOCKS;
-    const auto blocks = getTRBlocks<PurlinAtom>(bytes, putBlocks, maxReduceBlocks, ctx.world);
+    const auto blocks = getTRBlocks<PurlinAtom>(bytes, putBlocks);
     launchReduceScatterKernel<InputLayout, PurlinAtom, Element, TPolicy, kS, ro>
       (src, dst, bytes, ctx, sizes, blocks, stream);
   }
@@ -74,10 +72,7 @@ namespace purlin {
     constexpr auto latencyWorldUnroll = Policy::WORLD_UNROLL == AUTO ?
       host::getWorldUnroll<World>() : Policy::WORLD_UNROLL;
 
-    if (dispatchBytes <= Policy::LATENCY_THRESHOLD) {
-      if (dispatchBytes > ctx.packetStride / 2) {
-        throw std::invalid_argument("ReduceScatter payload exceeds packet capacity");
-      }
+    if (dispatchBytes <= Policy::LATENCY_THRESHOLD && dispatchBytes <= ctx.packetStride / 2) {
       using LRConfig = Configuration<
                 Policy::LR_THREADS,
         alignment,
@@ -94,106 +89,33 @@ namespace purlin {
       return;
     }
 
-    using TRConfig = Configuration<
-            Policy::THREADS,
-      alignment,
-      Policy::PIPE_STAGES,
-      Policy::STAGE_EXTENT,
-      Policy::UNROLL_FACTOR,
-      Policy::WORLD_UNROLL
-    >;
-    using PurlinAtomTR = Atom<NArch, TRConfig>;
-    // Large chunked transfers can trade fewer consumers for a deeper pipeline
-    // while keeping roughly the same amount of data in flight.
-    using TRConfigChunked = Configuration<
-            Policy::THREADS,
-      alignment,
-      (Policy::CHUNKED_PIPE_STAGES > 0 ? Policy::CHUNKED_PIPE_STAGES : Policy::PIPE_STAGES),
-      Policy::STAGE_EXTENT,
-      Policy::UNROLL_FACTOR,
-      Policy::WORLD_UNROLL
-    >;
-    using PurlinAtomChunked = Atom<NArch, TRConfigChunked>;
-    using NonChunkedConfig = CollectiveConfig<
-      CollectiveType::nonChunked,
-      Policy::NON_CHUNKED_PUT_BLOCKS,
-      UNUSED,
-      Policy::CHUNK_SIZE
-    >;
-    using ChunkedConfig = CollectiveConfig<
-      CollectiveType::chunked,
-      Policy::CHUNKED_PUT_BLOCKS,
-      UNUSED,
-      Policy::CHUNK_SIZE
-    >;
-
-    const auto footprint = isVariable(InputLayout) ? ctx.vState.totalBytes :
-      bytes * static_cast<size_t>(static_cast<int>(ctx.world));
-    if (footprint > ctx.stagingTRSize) {
-      constexpr size_t cyclicChunkSize = Policy::CYCLIC_CHUNK_SIZE > 0 ?
-        Policy::CYCLIC_CHUNK_SIZE : Policy::CHUNK_SIZE;
-      using TRConfigCyclic = Configuration<
-              Policy::THREADS,
-        alignment,
-        (Policy::CYCLIC_PIPE_STAGES > 0 ? Policy::CYCLIC_PIPE_STAGES :
-          (Policy::CHUNKED_PIPE_STAGES > 0 ? Policy::CHUNKED_PIPE_STAGES : Policy::PIPE_STAGES)),
-        Policy::STAGE_EXTENT,
-        Policy::UNROLL_FACTOR,
-        Policy::WORLD_UNROLL
-      >;
-      using PurlinAtomCyclic = Atom<NArch, TRConfigCyclic>;
-      using ChunkedCyclicConfig = CollectiveConfig<
-        CollectiveType::chunked,
-        Policy::CHUNKED_PUT_BLOCKS,
-        UNUSED,
-        cyclicChunkSize,
-        UNUSED,
-        LAT_THRESHOLD_DEFAULT,
-        StagingMode::cyclic
-      >;
-      const auto cyclicCtx = cyclicContext(ctx, cyclicChunkSize, ctx.world);
-      constexpr auto cyclicConsumers = Policy::CHUNKED_CONSUMER_BLOCKS == AUTO ?
-        Policy::MAX_CONSUMER_BLOCKS : Policy::CHUNKED_CONSUMER_BLOCKS;
-      rst<InputLayout, PurlinAtomCyclic, Element, ChunkedCyclicConfig, ro>
-        (src, dst, bytes, cyclicCtx, sizes, cyclicConsumers, stream);
+    constexpr int depth = Policy::CHUNKED_PIPE_STAGES > 0 ? Policy::CHUNKED_PIPE_STAGES : Policy::PIPE_STAGES;
+    using Config = Configuration<Policy::THREADS, alignment, depth, Policy::STAGE_EXTENT,
+      Policy::UNROLL_FACTOR, Policy::WORLD_UNROLL, isVariable(InputLayout) ? alignment : MAX_ACCESS_ALIGNMENT>;
+    using Resident = CollectiveConfig<Policy::PUT_BLOCKS, UNUSED, Policy::CHUNK_SIZE>;
+    const size_t total = isVariable(InputLayout) ? ctx.vState.totalBytes : bytes * static_cast<int>(ctx.world);
+    if (total > ctx.stagingTRSize) {
+      constexpr size_t chunk = Policy::CYCLIC_CHUNK_SIZE ? Policy::CYCLIC_CHUNK_SIZE : Policy::CHUNK_SIZE;
+      using Cyclic = CollectiveConfig<Policy::PUT_BLOCKS, UNUSED, chunk, 0, StagingMode::cyclic>;
+      using CyclicConfig = Configuration<Policy::THREADS, alignment,
+        (Policy::CYCLIC_PIPE_STAGES > 0 ? Policy::CYCLIC_PIPE_STAGES : depth), Policy::STAGE_EXTENT,
+        Policy::UNROLL_FACTOR, Policy::WORLD_UNROLL, isVariable(InputLayout) ? alignment : MAX_ACCESS_ALIGNMENT>;
+      rst<InputLayout, Atom<NArch, CyclicConfig>, Element, Cyclic, ro>(src, dst, bytes, ctx, sizes, stream);
       return;
     }
-    constexpr size_t nonChunkedMax = Policy::NON_CHUNKED_MAX_BYTES > 0 ?
-      Policy::NON_CHUNKED_MAX_BYTES : Policy::CHUNK_SIZE;
     if constexpr (mode == ReductionMode::nonDeterministic &&
                   InputLayout == DataLayout::scattered && multimemReducible<NArch, Element, ro>()) {
-      // Multimem reads every replica through the switch, producing W*S traffic
-      // instead of the (W-1)*S traffic from direct reads. It helps only when its
-      // instruction efficiency offsets that extra traffic, so small worlds limit
-      // it with MM_MAX_BYTES; a value of zero disables it.
-      constexpr auto mmMax = cuda::std::min(nonChunkedMax, Policy::MM_MAX_BYTES);
-      if (ctx.mcStagingTR != nullptr && bytes % 16 == 0 && dispatchBytes <= mmMax) {
-        using TRConfigMMBase = Configuration<
-                Policy::THREADS,
-          alignment,
-          (Policy::MM_PIPE_STAGES > 0 ? Policy::MM_PIPE_STAGES : Policy::PIPE_STAGES),
-          Policy::STAGE_EXTENT,
-          Policy::UNROLL_FACTOR,
-          Policy::WORLD_UNROLL
-        >;
-        using TRConfigMM = WithMultimem<TRConfigMMBase, Policy::MM_DEPTH>;
-        constexpr auto mmConsumers = Policy::MM_CONSUMER_BLOCKS == AUTO ?
-          Policy::MAX_CONSUMER_BLOCKS : Policy::MM_CONSUMER_BLOCKS;
-        rst<InputLayout, Atom<NArch, TRConfigMM>, Element, NonChunkedConfig, ro>
-          (src, dst, bytes, ctx, sizes, mmConsumers, stream);
+      constexpr size_t mmMax = Policy::MM_MAX_BYTES == static_cast<size_t>(AUTO) ? Policy::CHUNK_SIZE : Policy::MM_MAX_BYTES;
+      if (ctx.mcStagingTR && dispatchBytes <= mmMax) {
+        using MMConfig = Configuration<Policy::THREADS, alignment,
+          (Policy::MM_PIPE_STAGES > 0 ? Policy::MM_PIPE_STAGES : Policy::PIPE_STAGES), Policy::STAGE_EXTENT,
+          Policy::UNROLL_FACTOR, Policy::WORLD_UNROLL, isVariable(InputLayout) ? alignment : MAX_ACCESS_ALIGNMENT>;
+        using MM = Atom<NArch, WithMultimem<MMConfig, Policy::MM_DEPTH>>;
+        rst<InputLayout, MM, Element, Resident, ro>(src, dst, bytes, ctx, sizes, stream);
         return;
       }
     }
-    if (dispatchBytes <= nonChunkedMax) {
-      rst<InputLayout, PurlinAtomTR, Element, NonChunkedConfig, ro>
-        (src, dst, bytes, ctx, sizes, Policy::MAX_CONSUMER_BLOCKS, stream);
-    }
-    else {
-      constexpr auto chunkedConsumers = Policy::CHUNKED_CONSUMER_BLOCKS == AUTO ?
-        Policy::MAX_CONSUMER_BLOCKS : Policy::CHUNKED_CONSUMER_BLOCKS;
-      rst<InputLayout, PurlinAtomChunked, Element, ChunkedConfig, ro>
-        (src, dst, bytes, ctx, sizes, chunkedConsumers, stream);
-    }
+    rst<InputLayout, Atom<NArch, Config>, Element, Resident, ro>(src, dst, bytes, ctx, sizes, stream);
   }
 
   template<DataLayout InputLayout, typename Element, int NArch, ReduceOp ro = ReduceOp::add,

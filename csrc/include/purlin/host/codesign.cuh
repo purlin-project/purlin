@@ -4,14 +4,6 @@
 namespace purlin::host {
   static constexpr int FALLBACK = 0;
 
-  // Keep enough remote readers to use roughly 80% of unidir bw.
-  // Estimated at ceil(0.8 * bw / per-SM bw limit):
-  //   Ampere:     8 readers (300 GB/s link, 36 GB/s per SM)
-  //   Hopper:     8 readers (450 GB/s link, about 46 GB/s per SM)
-  //   Blackwell: 16 readers (900 GB/s link, 48 GB/s per SM)
-  static constexpr int MIN_SATURATION_READERS_SM80 = 8;
-  static constexpr int MIN_SATURATION_READERS_SM90 = 8;
-  static constexpr int MIN_SATURATION_READERS_SM100 = 16;
 
   template<int World>
   consteval int getWorldUnroll() {
@@ -28,21 +20,6 @@ namespace purlin::host {
   struct CodesignPolicyBase {
     static constexpr int UNROLL_FACTOR = 2;
     static constexpr int WORLD_UNROLL = AUTO;
-    // all2allV sends streams up to this size as packets with completion flags.
-    // Larger streams use a staging window for each destination/
-    static constexpr size_t PER_STREAM_THRESHOLD = 128UL * 1024UL;
-    // Slot size for an all2allV stream that outgrows its staging window.
-    // Each slot must drain before reuse, so larger slots reduce how often the
-    // stream waits. Use a multiple of CHUNK_SIZE; 0 uses CHUNK_SIZE itself.
-    static constexpr size_t CYCLIC_STREAM_CHUNK = 0;
-    // Once the largest all2allV stream reaches this size, assign blocks in
-    // proportion to stream sizes. Below it, use an even assignment to avoid
-    // the extra setup cost. A value of 0 always allows proportional assignment.
-    static constexpr size_t WEIGHTED_MAPPING_MIN_BYTES = 0;
-    // When enabled, use the small-transfer consumer count as a lower bound
-    // when sizing all2allV. Otherwise, crossing one pipeline's worth of data
-    // can drop the count to one consumer per peer, slowing a larger transfer.
-    static constexpr bool CONSUMER_FLOOR = false;
     static constexpr size_t LATENCY_THRESHOLD = 512UL * 1024UL;
     static constexpr int LR_THREADS = 512;
     static constexpr int THREADS = 128;
@@ -60,24 +37,6 @@ namespace purlin::host {
     // band's larger slots can keep a deep pipeline full, unlike the smaller
     // transfers handled by the resident chunked band.
     static constexpr int CYCLIC_PIPE_STAGES = 0;
-    // Maximum number of consumers in allGather's ALT band. AUTO uses
-    // MAX_CONSUMER_BLOCKS.
-    static constexpr int ALT_CONSUMER_BLOCKS = AUTO;
-    // Maximum consumers per peer in all2allV's large band, which starts at
-    // LARGE_CHUNK_MIN_BYTES. AUTO uses MAX_CONSUMER_BLOCKS.
-    static constexpr int LARGE_CONSUMER_BLOCKS = AUTO;
-    // Producer blocks all2allV uses once the largest split a rank sends reaches
-    // LARGE_CHUNK_MIN_BYTES. AUTO uses CHUNKED_PUT_BLOCKS.
-    static constexpr int LARGE_PUT_BLOCKS = AUTO;
-    // Maximum consumers in the chunked and cyclic bands of reduceScatter and
-    // allGather. AUTO uses MAX_CONSUMER_BLOCKS.
-    static constexpr int CHUNKED_CONSUMER_BLOCKS = AUTO;
-    // allGather uses CHUNKED_PIPE_STAGES and CHUNKED_CONSUMER_BLOCKS once the
-    // dispatch size reaches this threshold. Smaller chunked transfers keep
-    // the shallower pipeline and more consumers. A value of 0 applies the
-    // chunked settings throughout the chunked band.
-    static constexpr size_t DEEP_CHUNK_MIN_BYTES = 0;
-    static constexpr size_t NON_CHUNKED_MAX_BYTES = 0;
     static constexpr size_t CHUNK_SIZE_MID = 0;
     static constexpr size_t CHUNK_SIZE_LARGE = 0;
     static constexpr size_t MID_CHUNK_MIN_BYTES = static_cast<size_t>(-1);
@@ -88,19 +47,10 @@ namespace purlin::host {
     // PIPE_STAGES. Multimem reducers pipeline through registers, so this
     // setting affects only the put stage.
     static constexpr int MM_PIPE_STAGES = 0;
-    static constexpr int MM_CONSUMER_BLOCKS = AUTO;
-    // Maximum consumers in allReduce's cyclic multimem band. AUTO uses
-    // MM_CONSUMER_BLOCKS. The cyclic band's larger slots can supply more
-    // reducers than the resident band's smaller shards.
-    static constexpr int CYCLIC_MM_CONSUMER_BLOCKS = AUTO;
-    // Largest transfer handled by reduceScatter's multimem band. Set this to
-    // 0 to disable the band.
-    static constexpr size_t MM_MAX_BYTES = static_cast<size_t>(-1);
-    static constexpr int NON_CHUNKED_PUT_BLOCKS = 32;
-    static constexpr int CHUNKED_PUT_BLOCKS = 32;
-    static constexpr int LOCAL_PUT_BLOCKS = UNUSED;
+    // AUTO uses the resident chunk size. Zero disables multimem for reduceScatter.
+    static constexpr size_t MM_MAX_BYTES = static_cast<size_t>(AUTO);
+    static constexpr int PUT_BLOCKS = 32;
     static constexpr int GATHER_BLOCKS = UNUSED;
-    static constexpr int MAX_CONSUMER_BLOCKS = 32;
     static constexpr int ALT_THREADS = 0;
     static constexpr size_t ALT_MIN_BYTES = 0;
     static constexpr size_t ALT_MAX_BYTES = 0;
@@ -118,8 +68,7 @@ namespace purlin::host {
     struct BaseAllGather : CodesignPolicyBase {
       static constexpr size_t LATENCY_THRESHOLD = 1024;
       static constexpr size_t CHUNK_SIZE = 4UL * 1024UL * 1024UL;
-      static constexpr int CHUNKED_PUT_BLOCKS = 16;
-      static constexpr int MAX_CONSUMER_BLOCKS = 4;
+      static constexpr int PUT_BLOCKS = 16;
       static constexpr int ALT_THREADS = 256;
       static constexpr size_t ALT_MIN_BYTES = 1024;
       static constexpr size_t ALT_MAX_BYTES = 64UL * 1024UL;
@@ -129,8 +78,7 @@ namespace purlin::host {
     struct BaseAllGather<2> : CodesignPolicyBase {
       static constexpr size_t LATENCY_THRESHOLD = 512UL * 1024UL;
       static constexpr size_t CHUNK_SIZE = 4UL * 1024UL * 1024UL;
-      static constexpr int CHUNKED_PUT_BLOCKS = 16;
-      static constexpr int MAX_CONSUMER_BLOCKS = 16;
+      static constexpr int PUT_BLOCKS = 16;
       static constexpr int ALT_THREADS = 256;
       static constexpr size_t ALT_MIN_BYTES = 32UL * 1024UL * 1024UL;
       static constexpr size_t ALT_MAX_BYTES = static_cast<size_t>(-1);
@@ -140,8 +88,7 @@ namespace purlin::host {
     struct BaseAllGather<4> : CodesignPolicyBase {
       static constexpr size_t LATENCY_THRESHOLD = 256UL*1024UL;
       static constexpr size_t CHUNK_SIZE = 4UL*1024UL*1024UL;
-      static constexpr int CHUNKED_PUT_BLOCKS = 32;
-      static constexpr int MAX_CONSUMER_BLOCKS = 8;
+      static constexpr int PUT_BLOCKS = 32;
     };
 
     template<int World>
@@ -151,12 +98,6 @@ namespace purlin::host {
       static constexpr size_t CYCLIC_CHUNK_SIZE = MAX_STAGING_SIZE / 8;
       static constexpr int CHUNKED_PIPE_STAGES =
         (World == 2 || World == 4 || World == 8) ? 16 : 0;
-      static constexpr int CHUNKED_CONSUMER_BLOCKS =
-        World == 2 ? 8 : World == 4 ? 4 : World == 8 ? 2 : AUTO;
-      // Each peer gets its own consumers, so the total reader count is the
-      // per-peer count multiplied by the world size.
-      static_assert(World < 2 || World * (World == 2 ? 8 : World == 4 ? 4 : 2)
-        >= MIN_SATURATION_READERS_SM80);
     };
 
     template<int World>
@@ -164,25 +105,17 @@ namespace purlin::host {
 
     template<>
     struct LigamentAllGather<8> : BaseAllGather<8> {
-      static constexpr int MAX_CONSUMER_BLOCKS = 2;
-      static constexpr int ALT_CONSUMER_BLOCKS = 4;
       static constexpr int CHUNKED_PIPE_STAGES = 16;
-      static_assert(MAX_CONSUMER_BLOCKS * 7 >= MIN_SATURATION_READERS_SM90);
     };
 
     template<>
     struct LigamentAllGather<4> : BaseAllGather<4> {
-      static constexpr int MAX_CONSUMER_BLOCKS = 4;
       static constexpr int CHUNKED_PIPE_STAGES = 16;
-      static_assert(MAX_CONSUMER_BLOCKS * 3 >= MIN_SATURATION_READERS_SM90);
     };
 
     template<>
     struct LigamentAllGather<2> : BaseAllGather<2> {
-      static constexpr int MAX_CONSUMER_BLOCKS = 8;
       static constexpr int PIPE_STAGES = 16;
-      static constexpr int ALT_CONSUMER_BLOCKS = 16;
-      static_assert(MAX_CONSUMER_BLOCKS >= MIN_SATURATION_READERS_SM90);
     };
 
     template<int World>
@@ -193,29 +126,25 @@ namespace purlin::host {
     };
 
     template<int World>
-    struct CortexAllGather : CortexAllGatherBase<World> {
-    };
+    struct CortexAllGather : CortexAllGatherBase<World> {};
 
     template<>
     struct CortexAllGather<2> : CortexAllGatherBase<2> {
       static constexpr size_t LATENCY_THRESHOLD = 2UL * 1024UL * 1024UL;
       static constexpr int STAGE_EXTENT = 8;
-      static constexpr int MAX_CONSUMER_BLOCKS = 16;
     };
 
     template<>
     struct CortexAllGather<4> : CortexAllGatherBase<4> {
       static constexpr size_t LATENCY_THRESHOLD = 512UL * 1024UL;
       static constexpr int THREADS = 256;
-      static constexpr int MAX_CONSUMER_BLOCKS = 8;
     };
 
     template<>
     struct CortexAllGather<8> : CortexAllGatherBase<8> {
       static constexpr size_t LATENCY_THRESHOLD = 128UL * 1024UL;
       static constexpr int THREADS = 256;
-      static constexpr int CHUNKED_PUT_BLOCKS = 32;
-      static constexpr int MAX_CONSUMER_BLOCKS = 4;
+      static constexpr int PUT_BLOCKS = 32;
     };
 
     template<int World>
@@ -223,15 +152,11 @@ namespace purlin::host {
       static constexpr size_t LATENCY_THRESHOLD = 128UL * 1024UL;
       static constexpr int THREADS = 256;
       static constexpr int STAGE_EXTENT = 1;
-      static constexpr int NON_CHUNKED_PUT_BLOCKS = 16;
-      static constexpr int CHUNKED_PUT_BLOCKS = 16;
+      static constexpr int PUT_BLOCKS = 16;
       static constexpr int GATHER_BLOCKS = 16;
-      static constexpr int MAX_CONSUMER_BLOCKS = 32;
       static constexpr int PACED_MM_DEPTH = 1;
       static constexpr int MM_DEPTH = 8;
-      static constexpr int MM_CONSUMER_BLOCKS = 8;
       static constexpr size_t CHUNK_SIZE = 512UL * 1024UL;
-      static constexpr size_t NON_CHUNKED_MAX_BYTES = 1UL * 1024UL * 1024UL;
       static constexpr size_t CHUNK_SIZE_LARGE = 1UL * 1024UL * 1024UL;
       static constexpr size_t LARGE_CHUNK_MIN_BYTES = 64UL * 1024UL * 1024UL;
     };
@@ -241,7 +166,6 @@ namespace purlin::host {
       static constexpr size_t LATENCY_THRESHOLD = 512UL * 1024UL;
       static constexpr int THREADS = 256;
       static constexpr size_t CHUNK_SIZE = 4UL * 1024UL * 1024UL;
-      static constexpr int MAX_CONSUMER_BLOCKS = 32;
       // With only one peer, packet broadcasts provide no benefit once the
       // transfer is above the latency-oriented range.
     };
@@ -251,11 +175,9 @@ namespace purlin::host {
       static constexpr size_t LATENCY_THRESHOLD = 256UL * 1024UL;
       static constexpr int THREADS = 256;
       static constexpr int STAGE_EXTENT = 1;
-      static constexpr int NON_CHUNKED_PUT_BLOCKS = 16;
-      static constexpr int CHUNKED_PUT_BLOCKS = 16;
+      static constexpr int PUT_BLOCKS = 16;
       static constexpr int GATHER_BLOCKS = 16;
       static constexpr size_t CHUNK_SIZE = 512UL * 1024UL;
-      static constexpr size_t NON_CHUNKED_MAX_BYTES = 1UL * 1024UL * 1024UL;
       static constexpr size_t CHUNK_SIZE_MID = 1UL * 1024UL * 1024UL;
       static constexpr size_t MID_CHUNK_MIN_BYTES = 16UL * 1024UL * 1024UL;
       static constexpr size_t CHUNK_SIZE_LARGE = 2UL * 1024UL * 1024UL;
@@ -264,7 +186,6 @@ namespace purlin::host {
       // (16 blocks * 256 threads * depth 4), matching the fabric congestion
       // point we measured at world size 8.
       static constexpr int MM_DEPTH = 4;
-      static constexpr int MM_CONSUMER_BLOCKS = 16;
       static constexpr int PACED_MM_DEPTH = 2;
       static constexpr size_t LR_PARTITION_MIN_BYTES = 128UL * 1024UL;
       static constexpr size_t LR_PARTITION_MAX_BYTES = 1UL * 1024UL * 1024UL;
@@ -275,16 +196,14 @@ namespace purlin::host {
       static constexpr int THREADS = 128;
       static constexpr size_t CHUNK_SIZE = 2UL * 1024UL * 1024UL;
       static constexpr int STAGE_EXTENT = 2;
-      static constexpr int CHUNKED_PUT_BLOCKS = 16;
-      static constexpr int NON_CHUNKED_PUT_BLOCKS = 16;
-      static constexpr int MAX_CONSUMER_BLOCKS = 16;
+      static constexpr int PUT_BLOCKS = 16;
       // The reduce-then-gather path gives each shard its own staging window.
       // A100 measurements favored eight slots per window: four larger slots
       // reduced overlap and were 5% slower at 512 MiB, while smaller slots paid
       // the drain cost more often. FALLBACK can run at any supported world size,
       // so it reserves space using the largest possible divisor.
       static constexpr size_t CYCLIC_CHUNK_SIZE =
-        (MAX_STAGING_SIZE / (World < 2 ? MAX_RANKS_PER_DOMAIN : World)) / 8;
+        (MAX_STAGING_SIZE / (World < 2 ? MAX_RANKS_PER_DOMAIN : World) / (8 * MIN_CHUNK_SIZE)) * MIN_CHUNK_SIZE;
     };
 
     template<int World>
@@ -292,9 +211,7 @@ namespace purlin::host {
 
     template<>
     struct LigamentAllReduce<8> : BaseAllReduce<8> {
-      static constexpr int MAX_CONSUMER_BLOCKS = 16;
       static constexpr int PACED_MM_DEPTH = 2;
-      static constexpr size_t NON_CHUNKED_MAX_BYTES = 2UL * 1024UL * 1024UL;
       static constexpr size_t CYCLIC_CHUNK_SIZE = 4UL * 1024UL * 1024UL;
     };
 
@@ -303,26 +220,20 @@ namespace purlin::host {
       static constexpr int THREADS = 256;
       static constexpr size_t CHUNK_SIZE = 4UL * 1024UL * 1024UL;
       static constexpr int STAGE_EXTENT = 2;
-      static constexpr int CHUNKED_PUT_BLOCKS = 32;
-      static constexpr int NON_CHUNKED_PUT_BLOCKS = 32;
-      static constexpr int MAX_CONSUMER_BLOCKS = 32;
+      static constexpr int PUT_BLOCKS = 32;
       static constexpr size_t CYCLIC_CHUNK_SIZE = MAX_STAGING_SIZE / 8;
     };
 
     template<>
     struct LigamentAllReduce<2> : BaseAllReduce<2> {
-      static constexpr int MAX_CONSUMER_BLOCKS = 16;
       static constexpr int CHUNKED_PIPE_STAGES = 16;
     };
 
     template<>
-    struct LigamentAllReduce<4> : BaseAllReduce<4> {
-      static constexpr int MAX_CONSUMER_BLOCKS = 16;
-    };
+    struct LigamentAllReduce<4> : BaseAllReduce<4> {};
 
     template<int World>
-    struct CortexAllReduce : BaseAllReduce<World> {
-    };
+    struct CortexAllReduce : BaseAllReduce<World> {};
 
     template<>
     struct CortexAllReduce<2> : BaseAllReduce<2> {
@@ -348,50 +259,34 @@ namespace purlin::host {
         "world-eight partitioned LR packets must fit both buffer halves");
       static constexpr int LR_WIDE_THREADS = 512;
       static constexpr int STAGE_EXTENT = 4;
-      static constexpr int MAX_CONSUMER_BLOCKS = 16;
       static constexpr size_t CHUNK_SIZE = 4UL * 1024UL * 1024UL;
       static constexpr int PACED_MM_DEPTH = 4;
-      static constexpr int NON_CHUNKED_PUT_BLOCKS = 32;
-      static constexpr size_t NON_CHUNKED_MAX_BYTES = 8UL * 1024UL * 1024UL;
       static constexpr size_t LARGE_CHUNK_MIN_BYTES = 16UL * 1024UL * 1024UL;
-      static constexpr int MM_CONSUMER_BLOCKS = 16;
       static constexpr size_t CYCLIC_CHUNK_SIZE = 4UL * 1024UL * 1024UL;
-      static constexpr int CYCLIC_MM_CONSUMER_BLOCKS = 16;
     };
 
     template<int World>
     struct BaseAll2All : CodesignPolicyBase {
       static constexpr size_t LATENCY_THRESHOLD = 128UL * 1024UL;
-      static constexpr int LOCAL_PUT_BLOCKS = 4;
-      static constexpr int MAX_CONSUMER_BLOCKS = 4;
     };
 
     template<>
     struct BaseAll2All<2> : CodesignPolicyBase {
       static constexpr size_t CHUNK_SIZE = 2UL * 1024UL * 1024UL;
-      static constexpr int NON_CHUNKED_PUT_BLOCKS = 16;
-      static constexpr int CHUNKED_PUT_BLOCKS = 16;
-      static constexpr int LOCAL_PUT_BLOCKS = 8;
+      static constexpr int PUT_BLOCKS = 16;
     };
 
     template<>
     struct BaseAll2All<4> : CodesignPolicyBase {
       static constexpr size_t LATENCY_THRESHOLD = 256UL * 1024UL;
-      static constexpr int LOCAL_PUT_BLOCKS = 4;
-      static constexpr int MAX_CONSUMER_BLOCKS = 8;
     };
 
     template<int World>
     struct TendonAll2All : BaseAll2All<World> {
       static constexpr size_t CYCLIC_CHUNK_SIZE =
-        (MAX_STAGING_SIZE / (World < 2 ? MAX_RANKS_PER_DOMAIN : World)) / 8;
+        (MAX_STAGING_SIZE / (World < 2 ? MAX_RANKS_PER_DOMAIN : World) / (8 * MIN_CHUNK_SIZE)) * MIN_CHUNK_SIZE;
       static constexpr int CHUNKED_PIPE_STAGES =
         (World == 2 || World == 4 || World == 8) ? 16 : 0;
-      static constexpr int MAX_CONSUMER_BLOCKS =
-        World == 2 ? 16 : World == 4 ? 4 : World == 8 ? 2
-                                        : BaseAll2All<World>::MAX_CONSUMER_BLOCKS;
-      static_assert(World < 2 || (World - 1) * (World == 2 ? 16 : World == 4 ? 4 : 2)
-        >= MIN_SATURATION_READERS_SM80);
     };
 
     template<int World>
@@ -399,47 +294,36 @@ namespace purlin::host {
 
     template<>
     struct LigamentAll2All<8> : BaseAll2All<8> {
-      static constexpr int MAX_CONSUMER_BLOCKS = 2;
       static constexpr int CHUNKED_PIPE_STAGES = 16;
       static constexpr size_t CYCLIC_CHUNK_SIZE = 2UL * 1024UL * 1024UL;
-      static_assert(MAX_CONSUMER_BLOCKS * 7 >= MIN_SATURATION_READERS_SM90);
     };
 
     template<>
     struct LigamentAll2All<4> : BaseAll2All<4> {
-      static constexpr int MAX_CONSUMER_BLOCKS = 4;
       static constexpr int CHUNKED_PIPE_STAGES = 16;
-      static_assert(MAX_CONSUMER_BLOCKS * 3 >= MIN_SATURATION_READERS_SM90);
     };
 
     template<>
-    struct LigamentAll2All<2> : BaseAll2All<2> {
-      static constexpr int MAX_CONSUMER_BLOCKS = 16;
-    };
+    struct LigamentAll2All<2> : BaseAll2All<2> {};
 
     template<int World>
-    struct CortexAll2All : BaseAll2All<World> {
-    };
+    struct CortexAll2All : BaseAll2All<World> {};
 
     template<int World>
     struct CortexAll2AllV : BaseAll2All<World> {
-      static constexpr int CHUNKED_PUT_BLOCKS = 16;
-      static constexpr size_t PER_STREAM_THRESHOLD = 512UL * 1024UL;
+      static constexpr int PUT_BLOCKS = 16;
     };
 
     template<>
     struct CortexAll2AllV<8> : CortexAll2AllV<0> {
       static constexpr size_t LATENCY_THRESHOLD = 512UL * 1024UL;
       static constexpr int THREADS = 256;
-      static constexpr int CHUNKED_PUT_BLOCKS = 32;
-      static constexpr bool CONSUMER_FLOOR = true;
-      static constexpr size_t CYCLIC_STREAM_CHUNK = 4UL * 1024UL * 1024UL;
+      static constexpr int PUT_BLOCKS = 32;
     };
 
     template<>
     struct CortexAll2AllV<4> : BaseAll2All<4> {
-      static constexpr int CHUNKED_PUT_BLOCKS = 16;
-      static constexpr size_t PER_STREAM_THRESHOLD = 512UL * 1024UL;
+      static constexpr int PUT_BLOCKS = 16;
       static constexpr size_t LATENCY_THRESHOLD = 288UL * 1024UL;
       static constexpr size_t CHUNK_SIZE = 1UL * 1024UL * 1024UL;
       static constexpr int THREADS = 256;
@@ -473,7 +357,6 @@ namespace purlin::host {
       // At 128 threads, this reaches the multimem congestion point of roughly
       // 16,384 outstanding operations.
       static constexpr int MM_DEPTH = 8;
-      static constexpr int MM_CONSUMER_BLOCKS = 16;
     };
 
     template<>
@@ -482,26 +365,23 @@ namespace purlin::host {
       // Leave room above power-of-two sizes because reduceScatterV
       // chooses a policy using the largest per-rank transfer (maxBytes).
       static constexpr size_t LATENCY_THRESHOLD = 576UL * 1024UL;
-      static constexpr size_t NON_CHUNKED_MAX_BYTES = 5UL * 1024UL * 1024UL;
       static constexpr size_t CHUNK_SIZE = 4UL * 1024UL * 1024UL;
-      static constexpr int CHUNKED_PUT_BLOCKS = 32;
-      static constexpr int MAX_CONSUMER_BLOCKS = 32;
+      static constexpr int PUT_BLOCKS = 32;
       static constexpr size_t MM_MAX_BYTES = 0UL;
     };
 
     template<>
     struct BaseReduceScatter<4> : CodesignPolicyBase {
       static constexpr size_t LATENCY_THRESHOLD = 384UL * 1024UL;
-      static constexpr size_t NON_CHUNKED_MAX_BYTES = 2UL * 1024UL * 1024UL;
       static constexpr size_t CHUNK_SIZE = 1UL * 1024UL * 1024UL;
-      static constexpr int CHUNKED_PUT_BLOCKS = 32;
+      static constexpr int PUT_BLOCKS = 32;
       static constexpr size_t MM_MAX_BYTES = 0UL;
     };
 
     template<int World>
     struct TendonReduceScatter : BaseReduceScatter<World> {
       static constexpr size_t CYCLIC_CHUNK_SIZE =
-        (MAX_STAGING_SIZE / (World < 2 ? MAX_RANKS_PER_DOMAIN : World)) / 8;
+        (MAX_STAGING_SIZE / (World < 2 ? MAX_RANKS_PER_DOMAIN : World) / (8 * MIN_CHUNK_SIZE)) * MIN_CHUNK_SIZE;
     };
 
     template<int World>
@@ -510,39 +390,31 @@ namespace purlin::host {
     template<>
     struct LigamentReduceScatter<8> : BaseReduceScatter<8> {
       static constexpr size_t CHUNK_SIZE = 1UL * 1024UL * 1024UL;
-      static constexpr size_t NON_CHUNKED_MAX_BYTES = 2UL * 1024UL * 1024UL;
+      static constexpr size_t MM_MAX_BYTES = 2UL * 1024UL * 1024UL;
       static constexpr int CHUNKED_PIPE_STAGES = 16;
-      static constexpr int MAX_CONSUMER_BLOCKS = 16;
       static constexpr size_t CYCLIC_CHUNK_SIZE = 4UL * 1024UL * 1024UL;
-      static_assert(MAX_CONSUMER_BLOCKS >= MIN_SATURATION_READERS_SM90);
     };
 
     template<>
     struct LigamentReduceScatter<4> : BaseReduceScatter<4> {
       static constexpr int CHUNKED_PIPE_STAGES = 16;
-      static constexpr int MAX_CONSUMER_BLOCKS = 16;
       static constexpr size_t CHUNK_SIZE = 2UL * 1024UL * 1024UL;
-      static_assert(MAX_CONSUMER_BLOCKS >= MIN_SATURATION_READERS_SM90);
     };
 
     template<>
     struct LigamentReduceScatter<2> : BaseReduceScatter<2> {
       static constexpr int CHUNKED_PIPE_STAGES = 16;
-      static constexpr int MAX_CONSUMER_BLOCKS = 16;
-      static_assert(MAX_CONSUMER_BLOCKS >= MIN_SATURATION_READERS_SM90);
     };
 
     template<int World>
-    struct CortexReduceScatter : BaseReduceScatter<World> {
-    };
+    struct CortexReduceScatter : BaseReduceScatter<World> {};
 
     template<>
     struct CortexReduceScatter<2> : BaseReduceScatter<2> {
       static constexpr size_t LATENCY_THRESHOLD = 2UL * 1024UL * 1024UL;
       static constexpr int STAGE_EXTENT = 4;
       static constexpr size_t CHUNK_SIZE = 2UL * 1024UL * 1024UL;
-      static constexpr int CHUNKED_PUT_BLOCKS = 32;
-      static constexpr int MAX_CONSUMER_BLOCKS = 32;
+      static constexpr int PUT_BLOCKS = 32;
     };
 
     template<>
@@ -566,9 +438,6 @@ namespace purlin::host {
     template<>
     struct LigamentAllGatherV<8> : BaseAllGather<8> {
       static constexpr int CHUNKED_PIPE_STAGES = 16;
-      static constexpr int CHUNKED_CONSUMER_BLOCKS = 2;
-      static constexpr size_t DEEP_CHUNK_MIN_BYTES = 8UL * 1024UL * 1024UL;
-      static_assert(CHUNKED_CONSUMER_BLOCKS * 7 >= MIN_SATURATION_READERS_SM90);
     };
 
     template<>
@@ -580,45 +449,35 @@ namespace purlin::host {
     template<int World>
     struct TendonAll2AllV : TendonAll2All<World> {
       static constexpr int CHUNKED_PIPE_STAGES = 0;
-      static constexpr int MAX_CONSUMER_BLOCKS = BaseAll2All<World>::MAX_CONSUMER_BLOCKS;
-      static constexpr int CHUNKED_PUT_BLOCKS = World == 8 ? 32 : 16;
-      static constexpr bool CONSUMER_FLOOR = World == 8;
-      static constexpr int LARGE_PUT_BLOCKS = World == 8 ? 16 : AUTO;
+      static constexpr int PUT_BLOCKS = World == 8 ? 32 : 16;
       static constexpr size_t LARGE_CHUNK_MIN_BYTES = World == 8 ?
         64UL * 1024UL * 1024UL : static_cast<size_t>(-1);
     };
 
     template<int World>
     struct LigamentAll2AllV : BaseAll2All<World> {
-      static constexpr int CHUNKED_PUT_BLOCKS = 16;
+      static constexpr int PUT_BLOCKS = 16;
     };
 
     template<>
     struct LigamentAll2AllV<2> : BaseAll2All<2> {
-      static constexpr int CHUNKED_PUT_BLOCKS = 16;
+      static constexpr int PUT_BLOCKS = 16;
       static constexpr size_t LARGE_CHUNK_MIN_BYTES = 8UL * 1024UL * 1024UL;
-      static constexpr int LARGE_CONSUMER_BLOCKS = 16;
     };
 
     template<>
     struct LigamentAll2AllV<4> : BaseAll2All<4> {
-      static constexpr int CHUNKED_PUT_BLOCKS = 16;
+      static constexpr int PUT_BLOCKS = 16;
       static constexpr size_t LATENCY_THRESHOLD = 288UL*1024UL;
       static constexpr size_t CHUNK_SIZE = 512UL*1024UL;
     };
 
     template<>
     struct LigamentAll2AllV<8> : BaseAll2All<8> {
-      static constexpr int CHUNKED_PUT_BLOCKS = 32;
-      static constexpr int LARGE_PUT_BLOCKS = 16;
-      static constexpr bool CONSUMER_FLOOR = true;
+      static constexpr int PUT_BLOCKS = 32;
       static constexpr size_t CHUNK_SIZE = 512UL * 1024UL;
       static constexpr size_t LARGE_CHUNK_MIN_BYTES = 8UL * 1024UL * 1024UL;
       static constexpr int CHUNKED_PIPE_STAGES = 16;
-      static constexpr int LARGE_CONSUMER_BLOCKS = 2;
-      static_assert(LARGE_CONSUMER_BLOCKS * 7 >= MIN_SATURATION_READERS_SM90);
-      static constexpr size_t CYCLIC_STREAM_CHUNK = 4UL * 1024UL * 1024UL;
-      static constexpr size_t WEIGHTED_MAPPING_MIN_BYTES = LARGE_CHUNK_MIN_BYTES;
     };
 
     template<int World>
@@ -627,11 +486,8 @@ namespace purlin::host {
     template<>
     struct LigamentReduceScatterV<8> : BaseReduceScatter<8> {
       static constexpr size_t CHUNK_SIZE = 1UL * 1024UL * 1024UL;
-      static constexpr size_t NON_CHUNKED_MAX_BYTES = 2UL * 1024UL * 1024UL;
       static constexpr int CHUNKED_PIPE_STAGES = 16;
-      static constexpr int CHUNKED_CONSUMER_BLOCKS = 16;
       static constexpr size_t CYCLIC_CHUNK_SIZE = 4UL * 1024UL * 1024UL;
-      static_assert(CHUNKED_CONSUMER_BLOCKS >= MIN_SATURATION_READERS_SM90);
     };
   } // namespace detail
 
@@ -714,7 +570,7 @@ namespace purlin::host {
 
   template<int CodesignArch, int World>
   struct All2AllVCodesign : detail::BaseAll2All<World> {
-    static constexpr int CHUNKED_PUT_BLOCKS = 16;
+    static constexpr int PUT_BLOCKS = 16;
   };
 
   template<int World>
@@ -731,7 +587,7 @@ namespace purlin::host {
 
   template<int CodesignArch>
   struct All2AllVCodesign<CodesignArch, 4> : detail::BaseAll2All<4> {
-      static constexpr int CHUNKED_PUT_BLOCKS = 16;
+      static constexpr int PUT_BLOCKS = 16;
       static constexpr size_t LATENCY_THRESHOLD = 288UL*1024UL;
       static constexpr size_t CHUNK_SIZE = 512UL*1024UL;
   };
