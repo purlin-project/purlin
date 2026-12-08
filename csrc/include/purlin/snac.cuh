@@ -216,8 +216,7 @@ namespace purlin {
       if constexpr (cyclic) {
         const size_t capacity = scattered || seam == Seam::tail ? ctx.stagingTRSize / ctx.world_l : ctx.stagingTRSize;
         const size_t slots = cuda::ceil_div(capacity, TPolicy::CHUNK_SIZE);
-        //asserts(slots <= MAX_CHUNKS)
-        window.slots = cuda::fast_mod_div{slots};
+        window.slots = cuda::fast_mod_div{slots < MAX_CHUNKS ? slots : MAX_CHUNKS};
         window.stride = slots * TPolicy::CHUNK_SIZE;
       }
 
