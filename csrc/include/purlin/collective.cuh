@@ -38,7 +38,6 @@ namespace purlin {
   template<typename PurlinAtom, typename TPolicy, typename BT = int>
   __device__ __forceinline__
   static void all2allV(const SnacArgs<BT>& args, const Context& ctx) {
-    static_assert(TPolicy::PER_STREAM_THRESHOLD > 0);
     SNAC<PurlinAtom, TPolicy, ConsumeOp::copy, DataLayout::scatteredV, DataLayout::transposedV>::run(args, ctx);
   }
 

@@ -46,7 +46,6 @@ namespace purlin {
     } else {
       blocks = getLRBlocks<threads>(bytes);
     }
-    constexpr auto kS = 0;
     const Args kArgs{
       .src = src,
       .dst = dst,
@@ -55,7 +54,7 @@ namespace purlin {
       .headBlocks = headBlocks
     };
     allReduceKernel<PurlinAtom, Element, CollectiveConfigLR, path, ro>
-      <<<blocks, PurlinAtom::THREADS, kS, stream>>>(kArgs, ctx);
+      <<<blocks, PurlinAtom::THREADS, 0, stream>>>(kArgs, ctx);
   }
 
   template<typename PurlinAtom, typename Element, typename TPolicy, AllReducePath path,
@@ -63,11 +62,11 @@ namespace purlin {
   __host__ __forceinline__
   void launchAllReduceThroughput(const cuda::std::byte* __restrict__ const& src,
     cuda::std::byte* __restrict__ const& dst, const size_t& bytes, const Context& ctx,
-    const int& gatherBlocks, const int& maxReduceBlocks, cudaStream_t stream) {
-    constexpr auto kS = snacSmemBytes<PurlinAtom>();
-    constexpr auto putBlocks = TPolicy::PUT_BLOCKS;
-    const auto blocks = getTRBlocks<PurlinAtom>(
-      bytes, putBlocks + gatherBlocks, maxReduceBlocks, ctx.world);
+    cudaStream_t stream) {
+    constexpr auto kS = reductionSmemBytes<PurlinAtom>;
+    constexpr int gather = path == AllReducePath::composed ? TPolicy::GATHER_BLOCKS : 0;
+    const size_t shard = path == AllReducePath::composed ? bytes / ctx.world_l : bytes;
+    const int blocks = getTRBlocks<PurlinAtom>(shard, TPolicy::STAGE_BLOCKS + gather);
     const Args kArgs{
       .src = src,
       .dst = dst,
@@ -99,10 +98,7 @@ namespace purlin {
       bytes >= Policy::LR_PARTITION_MIN_BYTES && bytes <= Policy::LR_PARTITION_MAX_BYTES;
     if constexpr (sizeof(Element) <= sizeof(LRP::RT)) {
       const auto shardAlignment = static_cast<size_t>(ctx.world) * sizeof(LRP::RT);
-      if (partitionWindow) {
-        if (bytes % shardAlignment != 0) {
-          throw std::invalid_argument("Composed packet AllReduce requires bytes divisible by world * 8");
-        }
+      if (partitionWindow && bytes % shardAlignment == 0 && bytes / ctx.world_l <= ctx.packetStride / 4) {
         if (bytes <= Policy::LR_PARTITION_SMALL_MAX_BYTES) {
           launchLatency.template operator()<AllReducePath::composed, Policy::LR_PARTITION_SMALL_THREADS>();
         }
@@ -116,154 +112,45 @@ namespace purlin {
       }
     }
 
-    if (bytes <= Policy::LATENCY_THRESHOLD) {
+    if (bytes <= Policy::LATENCY_THRESHOLD && bytes <= ctx.packetStride / 2) {
       launchLatency.template operator()<AllReducePath::direct, Policy::LR_DIRECT_THREADS>();
       return;
     }
 
-    using TRConfig = Configuration<
-      Policy::THREADS,
-      alignment,
-      Policy::PIPE_STAGES,
-      Policy::STAGE_EXTENT,
-      Policy::UNROLL_FACTOR,
-      Policy::WORLD_UNROLL
-    >;
-    using PurlinAtomTR = Atom<NArch, TRConfig>;
-    // Large chunked transfers can trade fewer consumers for a deeper pipeline
-    // while keeping roughly the same amount of data in flight.
-    using TRConfigChunked = Configuration<
-            Policy::THREADS,
-      alignment,
-      (Policy::CHUNKED_PIPE_STAGES > 0 ? Policy::CHUNKED_PIPE_STAGES : Policy::PIPE_STAGES),
-      Policy::STAGE_EXTENT,
-      Policy::UNROLL_FACTOR,
-      Policy::WORLD_UNROLL
-    >;
-    using PurlinAtomTRChunked = Atom<NArch, TRConfigChunked>;
-    using NonChunkedConfig = CollectiveConfig<
-      CollectiveType::nonChunked,
-      Policy::NON_CHUNKED_PUT_BLOCKS,
-      Policy::GATHER_BLOCKS,
-      Policy::CHUNK_SIZE
-    >;
-    using ChunkedConfig = CollectiveConfig<
-      CollectiveType::chunked,
-      Policy::CHUNKED_PUT_BLOCKS,
-      Policy::GATHER_BLOCKS,
-      Policy::CHUNK_SIZE
-    >;
-    using ChunkedMidConfig = CollectiveConfig<
-      CollectiveType::chunked,
-      Policy::CHUNKED_PUT_BLOCKS,
-      Policy::GATHER_BLOCKS,
-      (Policy::CHUNK_SIZE_MID > 0 ? Policy::CHUNK_SIZE_MID : Policy::CHUNK_SIZE)
-    >;
-    using ChunkedLargeConfig = CollectiveConfig<
-      CollectiveType::chunked,
-      Policy::CHUNKED_PUT_BLOCKS,
-      Policy::GATHER_BLOCKS,
-      (Policy::CHUNK_SIZE_LARGE > 0 ? Policy::CHUNK_SIZE_LARGE : Policy::CHUNK_SIZE)
-    >;
-    constexpr size_t nonChunkedMax = Policy::NON_CHUNKED_MAX_BYTES > 0 ?
-      Policy::NON_CHUNKED_MAX_BYTES : Policy::CHUNK_SIZE;
-    static_assert(Policy::MID_CHUNK_MIN_BYTES == static_cast<size_t>(-1) ||
-      Policy::MID_CHUNK_MIN_BYTES <= Policy::LARGE_CHUNK_MIN_BYTES,
-      "an enabled mid-chunk tier must sit at or below the large-chunk boundary");
-    constexpr auto path = World == 2 ? AllReducePath::direct : AllReducePath::composed;
-    constexpr auto gatherBlocks = Policy::GATHER_BLOCKS == UNUSED ? 0 : Policy::GATHER_BLOCKS;
-
-    if (bytes > ctx.stagingTRSize) {
-      // Each cyclic slot must drain before it can be reused, so larger slots can
-      // work better here than in the resident chunked band.
-      constexpr auto defaultCyclicChunk = Policy::CHUNK_SIZE_LARGE > 0 ?
-        Policy::CHUNK_SIZE_LARGE : Policy::CHUNK_SIZE;
-      constexpr auto cyclicChunk = Policy::CYCLIC_CHUNK_SIZE > 0 ?
-        Policy::CYCLIC_CHUNK_SIZE : defaultCyclicChunk;
-      const auto regions = path == AllReducePath::direct ? 1 : static_cast<int>(ctx.world);
-      const auto launchCyclic = [&]<size_t ChunkSize> {
-        using ChunkedCyclicConfig = CollectiveConfig<
-          CollectiveType::chunked,
-          Policy::CHUNKED_PUT_BLOCKS,
-          Policy::GATHER_BLOCKS,
-          ChunkSize,
-          UNUSED,
-          LAT_THRESHOLD_DEFAULT,
-          StagingMode::cyclic
-        >;
-        const auto cyclicCtx = cyclicContext(ctx, ChunkSize, regions);
-        if constexpr (mode == ReductionMode::nonDeterministic &&
-                    path == AllReducePath::composed && multimemReducible<NArch, Element, ro>()) {
-          if (ctx.mcStagingTR != nullptr && bytes % (static_cast<size_t>(ctx.world) * 16) == 0) {
-            using AtomCyclicMM = Atom<NArch, WithMultimem<TRConfig, Policy::MM_DEPTH>>;
-            constexpr auto residentMmConsumers = Policy::MM_CONSUMER_BLOCKS == AUTO ?
-              Policy::MAX_CONSUMER_BLOCKS : Policy::MM_CONSUMER_BLOCKS;
-            constexpr auto mmConsumers = Policy::CYCLIC_MM_CONSUMER_BLOCKS == AUTO ?
-              residentMmConsumers : Policy::CYCLIC_MM_CONSUMER_BLOCKS;
-            launchAllReduceThroughput<AtomCyclicMM, Element, ChunkedCyclicConfig, path, ro>(
-              src, dst, bytes, cyclicCtx, gatherBlocks, mmConsumers, stream);
-            return;
-          }
-        }
-        launchAllReduceThroughput<PurlinAtomTRChunked, Element, ChunkedCyclicConfig, path, ro>(
-          src, dst, bytes, cyclicCtx, gatherBlocks, Policy::MAX_CONSUMER_BLOCKS, stream);
-      };
-      if constexpr (NArch == 900 && World == 8 && cyclicChunk > defaultCyclicChunk) {
-        if (ctx.stagingTRSize < MAX_STAGING_SIZE) {
-          launchCyclic.template operator()<defaultCyclicChunk>();
+    constexpr int depth = Policy::CHUNKED_PIPE_STAGES > 0 ? Policy::CHUNKED_PIPE_STAGES : Policy::PIPE_STAGES;
+    using Config = Configuration<Policy::THREADS, alignment, depth, Policy::STAGE_EXTENT,
+      Policy::UNROLL_FACTOR, Policy::WORLD_UNROLL>;
+    using AtomTR = Atom<NArch, Config>;
+    constexpr int puts = Policy::STAGE_BLOCKS;
+    constexpr int gathers = Policy::GATHER_BLOCKS < consumerLimit<AtomTR> ? Policy::GATHER_BLOCKS : consumerLimit<AtomTR>;
+    const bool composed = World != 2 && bytes % (static_cast<size_t>(ctx.world) * Config::GMEM_ACCESS_ALIGNMENT_BYTES) == 0;
+    const auto launch = [&]<size_t chunk, StagingMode staging, int mmDepth> {
+      using Schedule = CollectiveConfig<puts, gathers, chunk, 0, staging>;
+      if constexpr (mode == ReductionMode::nonDeterministic && multimemReducible<NArch, Element, ro>()) {
+        if (composed && ctx.mcStagingTR) {
+          using MM = Atom<NArch, WithMultimem<Config, mmDepth>>;
+          launchAllReduceThroughput<MM, Element, Schedule, AllReducePath::composed, ro>(src, dst, bytes, ctx, stream);
           return;
         }
       }
-      launchCyclic.template operator()<cyclicChunk>();
-      return;
-    }
-    const auto dispatchThroughput = [&]<typename AtomTR>(
-      const int fineReduceBlocks, const int largeReduceBlocks) {
-      if (bytes <= nonChunkedMax) {
-        launchAllReduceThroughput<AtomTR, Element, NonChunkedConfig, path, ro>(
-          src, dst, bytes, ctx, gatherBlocks, fineReduceBlocks, stream);
-      }
-      else if (bytes >= Policy::LARGE_CHUNK_MIN_BYTES) {
-        launchAllReduceThroughput<PurlinAtomTRChunked, Element, ChunkedLargeConfig, path, ro>(
-          src, dst, bytes, ctx, gatherBlocks, largeReduceBlocks, stream);
-      }
-      else if (bytes >= Policy::MID_CHUNK_MIN_BYTES) {
-        launchAllReduceThroughput<PurlinAtomTRChunked, Element, ChunkedMidConfig, path>(
-          src, dst, bytes, ctx, gatherBlocks, fineReduceBlocks, stream);
-      }
-      else {
-        launchAllReduceThroughput<PurlinAtomTRChunked, Element, ChunkedConfig, path, ro>(
-          src, dst, bytes, ctx, gatherBlocks, fineReduceBlocks, stream);
+      if (composed) {
+        launchAllReduceThroughput<AtomTR, Element, Schedule, AllReducePath::composed, ro>(src, dst, bytes, ctx, stream);
+      } else {
+        launchAllReduceThroughput<AtomTR, Element, Schedule, AllReducePath::direct, ro>(src, dst, bytes, ctx, stream);
       }
     };
-    if constexpr (mode == ReductionMode::nonDeterministic &&
-                  path == AllReducePath::composed && multimemReducible<NArch, Element, ro>()) {
-      if (ctx.mcStagingTR != nullptr && bytes % (static_cast<size_t>(ctx.world) * 16) == 0) {
-        using AtomLarge = Atom<NArch, WithMultimem<TRConfig, Policy::MM_DEPTH>>;
-        using AtomPaced = Atom<NArch, WithMultimem<TRConfig, Policy::PACED_MM_DEPTH>>;
-        constexpr auto mmConsumers = Policy::MM_CONSUMER_BLOCKS == AUTO ?
-          Policy::MAX_CONSUMER_BLOCKS : Policy::MM_CONSUMER_BLOCKS;
-        if (bytes <= nonChunkedMax) {
-          launchAllReduceThroughput<AtomPaced, Element, NonChunkedConfig, path, ro>(
-            src, dst, bytes, ctx, gatherBlocks, Policy::MAX_CONSUMER_BLOCKS, stream);
-        }
-        else if (bytes >= Policy::LARGE_CHUNK_MIN_BYTES) {
-          launchAllReduceThroughput<AtomLarge, Element, ChunkedLargeConfig, path, ro>(
-            src, dst, bytes, ctx, gatherBlocks, mmConsumers, stream);
-        }
-        else if (bytes >= Policy::MID_CHUNK_MIN_BYTES) {
-          launchAllReduceThroughput<AtomPaced, Element, ChunkedMidConfig, path, ro>(
-            src, dst, bytes, ctx, gatherBlocks, Policy::MAX_CONSUMER_BLOCKS, stream);
-        }
-        else {
-          launchAllReduceThroughput<AtomPaced, Element, ChunkedConfig, path, ro>(
-            src, dst, bytes, ctx, gatherBlocks, Policy::MAX_CONSUMER_BLOCKS, stream);
-        }
-        return;
-      }
+    constexpr size_t large = Policy::CHUNK_SIZE_LARGE ? Policy::CHUNK_SIZE_LARGE : Policy::CHUNK_SIZE;
+    if (bytes > ctx.stagingTRSize) {
+      constexpr size_t chunk = Policy::CYCLIC_CHUNK_SIZE ? Policy::CYCLIC_CHUNK_SIZE : large;
+      launch.template operator()<chunk, StagingMode::cyclic, Policy::MM_DEPTH>();
+    } else if (bytes >= Policy::LARGE_CHUNK_MIN_BYTES) {
+      launch.template operator()<large, StagingMode::resident, Policy::MM_DEPTH>();
+    } else if (bytes >= Policy::MID_CHUNK_MIN_BYTES) {
+      constexpr size_t mid = Policy::CHUNK_SIZE_MID ? Policy::CHUNK_SIZE_MID : Policy::CHUNK_SIZE;
+      launch.template operator()<mid, StagingMode::resident, Policy::PACED_MM_DEPTH>();
+    } else {
+      launch.template operator()<Policy::CHUNK_SIZE, StagingMode::resident, Policy::PACED_MM_DEPTH>();
     }
-    dispatchThroughput.template operator()<PurlinAtomTR>(
-      Policy::MAX_CONSUMER_BLOCKS, Policy::MAX_CONSUMER_BLOCKS);
   }
 
   template<int arch, typename Element, ReduceOp ro = ReduceOp::add,

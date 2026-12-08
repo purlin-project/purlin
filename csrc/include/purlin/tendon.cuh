@@ -15,19 +15,35 @@
 #include "cuda/__iterator/transform_iterator.h"
 
 namespace purlin {
+  template<int arch, ReduceOp ro>
+    requires (arch >= 800)
+  struct WarpReduce<arch, ro> : WarpReduce<700, ro> {
+    using WarpReduce<700, ro>::operator();
+
+    template<typename T>
+      requires (cuda::std::is_same_v<T, int> || cuda::std::is_same_v<T, unsigned int>)
+    __device__ __forceinline__
+    T operator()(T value) const {
+      if constexpr (ro == ReduceOp::add) return __reduce_add_sync(0xffffffff, value);
+      else if constexpr (ro == ReduceOp::min) return __reduce_min_sync(0xffffffff, value);
+      else return __reduce_max_sync(0xffffffff, value);
+    }
+  };
+
   template <typename Element>
   __device__ __forceinline__
   void cpAsync(Element* __restrict__ const& smem_ptr, const Element* __restrict__ const& gmem_ptr) {
     constexpr int Size = alignof(Element);
     static_assert(sizeof(Element) == alignof(Element));
     static_assert(Size == 4 || Size == 8 || Size == 16, "cp.async only supports Size in {4, 8, 16}");
-    uint32_t sp = __cvta_generic_to_shared(smem_ptr);
-    asm volatile(
-      "cp.async.cg.shared.global [%0], [%1], %2;\n"
-      :
-      : "r"(sp), "l"(gmem_ptr), "n"(Size)
-      : "memory"
-    );
+    const uint32_t sp = __cvta_generic_to_shared(smem_ptr);
+    if constexpr (Size == 16) {
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+        :: "r"(sp), "l"(gmem_ptr) : "memory");
+    } else {
+      asm volatile("cp.async.ca.shared.global [%0], [%1], %2;"
+        :: "r"(sp), "l"(gmem_ptr), "n"(Size) : "memory");
+    }
   }
   // cp.async.wait_group N: wait until at most N groups remain outstanding
   template<int N>
@@ -159,7 +175,66 @@ namespace purlin::tendon {
     }
   };
 
-  template<typename Config, typename RedOp, typename Element, typename Src>
+  template<typename Config, typename Value, typename Src, typename Dest, typename Counts = const int*>
+  struct PredicatedCopyOp : CopyPipelineOp<Config, Value, Src, Dest> {
+    using Values = typename PipelineWorkspace<Config, Value>::Values;
+    static constexpr size_t stageVectors = Config::THREADS * Config::ELEMS_PER_THREAD;
+    Counts vectors;
+    int completedStage = -1;
+
+    __device__ __forceinline__
+    void advance() { ++completedStage; }
+
+    __device__ __forceinline__
+    void prefetch(int row, int stage) const {
+      auto* slot = this->workspace.data + row * stageVectors;
+      eachValid(stage, [&](int, int v, int shard, size_t index) {
+        const auto* src = reinterpret_cast<const Value*>(this->source.advance(shard));
+        cpAsync(slot + v, src + index);
+      });
+    }
+
+    __device__ __forceinline__
+    Values read(int row) const {
+      const auto* slot = this->workspace.data + row * stageVectors;
+      Values values{};
+      eachValid(completedStage, [&](int i, int v, int, size_t) { values[i] = slot[v]; });
+      return values;
+    }
+
+    __device__ __forceinline__
+    Values refill(int row, int stage) const {
+      const auto values = read(row);
+      prefetch(row, stage);
+      return values;
+    }
+
+    __device__ __forceinline__
+    void consume(int stage, const Values& values) const {
+      eachValid(stage, [&](int i, int, int shard, size_t index) {
+        auto* dst = reinterpret_cast<Value*>(this->destination.advance(shard));
+        dst[index] = values[i];
+      });
+    }
+
+  private:
+    template<typename F>
+    __device__ __forceinline__
+    void eachValid(int stage, const F& access) const {
+      const int shard = stage % this->source.n;
+      const size_t first = static_cast<size_t>(stage / this->source.n) * stageVectors;
+      size_t end;
+      if constexpr (cuda::std::is_pointer_v<Counts>) end = vectors[shard];
+      else end = vectors;
+      purlin::static_for<Config::ELEMS_PER_THREAD>([&](auto i) {
+        const int vectorInStage = threadIdx.x + i * Config::THREADS;
+        const size_t index = first + vectorInStage;
+        if (index < end) access(i, vectorInStage, shard, index);
+      });
+    }
+  };
+
+  template<typename Config, typename RedOp, typename Element, typename Src, typename SourceCount, bool predicated = false>
   struct ReducePipelineOp : PipelineOperation {
     using VE = cuda::std::conditional_t<
       (Config::ALIGNMENT_BYTES > sizeof(Element)), typename PackedElement<Element>::type, Element>;
@@ -170,20 +245,24 @@ namespace purlin::tendon {
     using Accumulator = AlignedArray<AccumType, VECTOR_WIDTH>;
     using VERaw = DataToRawType<VE>::type;
     using Value = AlignedArray<VERaw, VECTOR_WIDTH>;
+    using Values = PipelineWorkspace<Config, Value>::Values;
     static constexpr int STAGE_ELEMENTS = Config::STAGE_BYTES / sizeof(Value);
     static_assert(cuda::std::is_trivially_copyable_v<Value>);
 
     const Src& sources;
-    const cuda::fast_mod_div<unsigned> sourceCount;
+    const SourceCount& sourceCount;
     Value* __restrict__ destination;
     PipelineWorkspace<Config, Value> workspace;
+    const size_t validVectors;
     Accumulator accumulators[Config::ELEMS_PER_THREAD];
-    int ticker;
-    int chunkIdx;
+    int ticker = 0;
+    int chunkIdx = 0;
 
     __device__ __forceinline__
-    ReducePipelineOp(Value* dst, const Src& src, int n, Value* shared) :
-      sources(src), sourceCount{static_cast<unsigned>(n)}, destination(dst), workspace{shared}, ticker(0), chunkIdx(0) {}
+    ReducePipelineOp(Value* dst, const Src& src, const SourceCount& n, Value* shared, const size_t vectors = 0) :
+      sources(src), sourceCount(n), destination(dst), workspace{shared}, validVectors(vectors) {
+      clearAccumulators();
+    }
 
     __device__ __forceinline__
     void clearAccumulators() {
@@ -202,16 +281,33 @@ namespace purlin::tendon {
 
     __device__ __forceinline__
     void prefetch(int row, int stage) const {
-      workspace.prefetch(row, stageSource(stage));
+      if constexpr (predicated) {
+        const auto [tile, peer] = cuda::div(static_cast<unsigned>(stage), sourceCount);
+        if (static_cast<size_t>(tile) * STAGE_ELEMENTS + threadIdx.x >= validVectors) return;
+        const auto* source = reinterpret_cast<const Value*>(sources[peer]);
+        auto* slot = workspace.data + row * STAGE_ELEMENTS;
+        eachVector(tile, [&](int, int v, size_t index) { cpAsync(slot + v, source + index); });
+      } else {
+        workspace.prefetch(row, stageSource(stage));
+      }
     }
 
     __device__ __forceinline__
-    auto refill(int row, int stage) const {
-      return workspace.refill(row, stageSource(stage));
+    Values refill(int row, int stage) const {
+      if constexpr (!predicated) return workspace.refill(row, stageSource(stage));
+      const auto values = read(row);
+      prefetch(row, stage);
+      return values;
     }
 
     __device__ __forceinline__
-    auto read(int row) const { return workspace.read(row); }
+    Values read(int row) const {
+      if constexpr (!predicated) return workspace.read(row);
+      const auto* slot = workspace.data + row * STAGE_ELEMENTS;
+      Values values{};
+      eachVector(chunkIdx, [&](int i, int v, size_t) { values[i] = slot[v]; });
+      return values;
+    }
 
     __device__ __forceinline__
     void commit() const {
@@ -224,13 +320,12 @@ namespace purlin::tendon {
       cpAsyncWait<N>();
     }
 
-    template<typename Values>
     __device__ __forceinline__
     void consume(const int, const Values& values) {
       constexpr Converter<AccumType, VE> loadConv{};
       constexpr Converter<VERaw, AccumType> storeConv{};
       constexpr RedOp op{};
-      purlin::static_for<Config::ELEMS_PER_THREAD>([&](auto i) {
+      eachVector(chunkIdx, [&](int i, int, size_t) {
         Accumulator value{};
         purlin::static_for<VECTOR_WIDTH>([&](auto j) {
           value[j] = loadConv(values[i][j]);
@@ -240,14 +335,12 @@ namespace purlin::tendon {
 
       if (ticker == static_cast<int>(sourceCount)) {
         ticker = 0;
-        purlin::static_for<Config::ELEMS_PER_THREAD>([&](auto i) {
+        eachVector(chunkIdx, [&](int i, int, size_t index) {
           Value result{};
           purlin::static_for<VECTOR_WIDTH>([&](auto j) {
             result[j] = storeConv(accumulators[i][j]);
           });
-          const auto offset = static_cast<size_t>(chunkIdx) * STAGE_ELEMENTS +
-            (i * Config::THREADS + threadIdx.x);
-          destination[offset] = result;
+          destination[index] = result;
         });
         ++chunkIdx;
         clearAccumulators();
@@ -260,6 +353,16 @@ namespace purlin::tendon {
       const auto [tile, peer] = cuda::div(static_cast<unsigned>(stage), sourceCount);
       const auto* source = reinterpret_cast<const Value*>(sources[peer]);
       return source + static_cast<size_t>(tile) * STAGE_ELEMENTS + threadIdx.x;
+    }
+
+    template<typename F>
+    __device__ __forceinline__
+    void eachVector(size_t tile, const F& access) const {
+      purlin::static_for<Config::ELEMS_PER_THREAD>([&](auto i) {
+        const int v = threadIdx.x + i * Config::THREADS;
+        const size_t index = tile * STAGE_ELEMENTS + v;
+        if (!predicated || index < validVectors) access(i, v, index);
+      });
     }
   };
 
@@ -292,31 +395,53 @@ struct purlin::Atom<800, Config_> {
 
   template<typename Dest, typename Src, typename Workspace>
   __device__ __forceinline__
-  static void copy(const Dest& dst, const Src& src, const size_t& bytes, const Workspace& workspace) {
-    static_assert(
-      (cuda::std::is_base_of_v<CopyArgs, Dest> || cuda::std::is_convertible_v<const Dest&, cuda::std::byte*>)
-      && (cuda::std::is_base_of_v<CopyArgs, Src> || cuda::std::is_convertible_v<const Src&, const cuda::std::byte*>)
-      && (cuda::std::is_same_v<Workspace, cuda::std::byte*>
-        || cuda::std::is_same_v<Workspace, cuda::std::byte* __restrict__>));
+  static void copy(const Dest& dst, const Src& src, const size_t& bytes, Workspace workspace) {
+    static_assert(isJaggedCopy<Dest> || cuda::std::is_base_of_v<CopyArgs, Dest>
+      || cuda::std::is_convertible_v<const Dest&, cuda::std::byte*>);
+    static_assert(isJaggedCopy<Src> || cuda::std::is_base_of_v<CopyArgs, Src>
+      || cuda::std::is_convertible_v<const Src&, const cuda::std::byte*>);
+    static_assert(cuda::std::is_same_v<Workspace, cuda::std::byte*>
+      || cuda::std::is_same_v<Workspace, cuda::std::byte* __restrict__>);
     const auto& dstArgs = asCopyArgs<cuda::std::byte*>(dst);
     const auto& srcArgs = asCopyArgs<const cuda::std::byte*>(src);
     using AT = AlignedType<Config::ALIGNMENT_BYTES>::type;
     constexpr int VectorWidth = Config::ALIGNMENT_BYTES / sizeof(AT);
     using VT = AlignedArray<AT, VectorWidth, Config::ALIGNMENT_BYTES>;
-    const auto roundedBytes = cuda::round_down(bytes, Config::STAGE_BYTES);
-    const auto stagesPerSource = roundedBytes / Config::STAGE_BYTES;
-    const auto totalStages = stagesPerSource * srcArgs.n;
-    if (totalStages < Config::PIPE_STAGES) {
-      Atom<700, Config_>::copy(dstArgs, srcArgs, bytes, workspace);
-      return;
+    using Source = cuda::std::remove_cvref_t<decltype(srcArgs)>;
+    using Destination = cuda::std::remove_cvref_t<decltype(dstArgs)>;
+    auto* shared = reinterpret_cast<VT*>(workspace);
+
+    if constexpr (isJaggedCopy<Src> || isJaggedCopy<Dest>) {
+      const auto& jagged = [&]() -> const auto& {
+        if constexpr (isJaggedCopy<Src>) return src;
+        else return dst;
+      }();
+      const int stages = jagged.logicalStages;
+      if (stages == 0) return;
+      tendon::PredicatedCopyOp<Config, VT, Source, Destination> operation{{srcArgs, dstArgs, shared}, jagged.vectors};
+      Pipeline<Config>::run(stages < Config::PIPE_STAGES ? Config::PIPE_STAGES : stages, operation);
     }
-    using Operation = tendon::CopyPipelineOp<Config, VT, cuda::std::remove_cvref_t<decltype(srcArgs)>,
-      cuda::std::remove_cvref_t<decltype(dstArgs)>>;
-    Operation operation{srcArgs, dstArgs, reinterpret_cast<VT*>(workspace)};
-    Pipeline<Config>::run(static_cast<int>(totalStages), operation);
-    if (bytes > roundedBytes) {
-      Atom<700, Config_>::copy(dstArgs.withOffset(roundedBytes), srcArgs.withOffset(roundedBytes),
-        bytes - roundedBytes, workspace);
+    else {
+      const int peers = srcArgs.n;
+      const size_t fullTiles = bytes / Config::STAGE_BYTES;
+      const size_t fullStages = fullTiles * peers;
+      int predicatedStages = bytes % Config::STAGE_BYTES ? peers : 0;
+      size_t copiedBytes = 0;
+      if (fullStages >= Config::PIPE_STAGES) {
+        tendon::CopyPipelineOp<Config, VT, Source, Destination> operation{srcArgs, dstArgs, shared};
+        Pipeline<Config>::run(static_cast<int>(fullStages), operation);
+        copiedBytes = fullTiles * Config::STAGE_BYTES;
+      } else {
+        predicatedStages += static_cast<int>(fullStages);
+      }
+      if (predicatedStages) {
+        const auto tailSrc = srcArgs.withOffset(copiedBytes);
+        const auto tailDst = dstArgs.withOffset(copiedBytes);
+        const int vectors = static_cast<int>((bytes - copiedBytes) / sizeof(VT));
+        using Op = tendon::PredicatedCopyOp<Config, VT, decltype(tailSrc), decltype(tailDst), int>;
+        Op operation{{tailSrc, tailDst, shared}, vectors};
+        Pipeline<Config>::run(predicatedStages < Config::PIPE_STAGES ? Config::PIPE_STAGES : predicatedStages, operation);
+      }
     }
   }
 
@@ -326,32 +451,33 @@ struct purlin::Atom<800, Config_> {
     int mathArch = NARCH,
     typename Dst,
     typename Src,
+    typename SourceCount,
     typename Workspace
   >
   __device__ __forceinline__
-  static void reduce(Dst dst, Src src, size_t bytes, int n, Workspace workspace) {
+  static void reduce(Dst dst, Src src, size_t bytes, SourceCount n, Workspace workspace) {
     static_assert(result == ReduceResult::unicast);
     using Element = cuda::std::remove_pointer_t<Dst>;
+    using RedOp = typename LoweredReduceOp<ro, mathArch>::type;
+    using Operation = tendon::ReducePipelineOp<Config, RedOp, Element, Src, SourceCount>;
+    using Value = typename Operation::Value;
+    auto* out = reinterpret_cast<Value*>(dst);
+    void* shared = workspace;
     size_t pipelineBytes = cuda::round_down(bytes, Config::STAGE_BYTES);
-    const auto stagesPerPeer = static_cast<int>(pipelineBytes / Config::STAGE_BYTES);
-    const auto totalStages = stagesPerPeer * n;
+    const auto totalStages = pipelineBytes / Config::STAGE_BYTES * n;
     if (totalStages >= Config::PIPE_STAGES) {
-      using RedOp = typename LoweredReduceOp<ro, mathArch>::type;
-      using Operation = tendon::ReducePipelineOp<Config, RedOp, Element, Src>;
-      using Value = typename Operation::Value;
-      void* shared = workspace;
-      Operation operation{reinterpret_cast<Value*>(dst), src, n, static_cast<Value*>(shared)};
-      operation.clearAccumulators();
-      Pipeline<Config>::run(totalStages, operation);
+      Operation operation{out, src, n, static_cast<Value*>(shared)};
+      Pipeline<Config>::run(static_cast<int>(totalStages), operation);
     } else {
       pipelineBytes = 0;
     }
-
-    if (bytes > pipelineBytes) {
-      Atom<700, Config_>::template reduce<result, ro, mathArch>(
-        dst + pipelineBytes / sizeof(Element),
-        tendon::OffsetSources{src, pipelineBytes}, bytes - pipelineBytes, n, workspace);
-    }
+    const size_t vectors = (bytes - pipelineBytes) / sizeof(Value);
+    if (vectors == 0) return;
+    const auto tailSrc = tendon::OffsetSources{src, pipelineBytes};
+    using TailOp = tendon::ReducePipelineOp<Config, RedOp, Element, decltype(tailSrc), SourceCount, true>;
+    TailOp tail{out + pipelineBytes / sizeof(Value), tailSrc, n, static_cast<Value*>(shared), vectors};
+    const int stages = static_cast<int>(cuda::ceil_div(vectors, Operation::STAGE_ELEMENTS)) * n;
+    Pipeline<Config>::run(stages < Config::PIPE_STAGES ? Config::PIPE_STAGES : stages, tail);
   }
 };
 #endif //PURLIN_TENDON_CUH

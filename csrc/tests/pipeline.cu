@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include <cuda/ptx>
 #include <cuda/std/array>
 #include <purlin/pipeline.cuh>
 
@@ -86,7 +87,7 @@ __global__ void checkPipeline(const uint32_t* source, uint32_t* destination, int
   extern __shared__ __align__(16) uint32_t workspace[];
   constexpr int groups = warpPipelines ? 2 : 1;
   const auto group = warpPipelines ? threadIdx.x / C::THREADS : 0u;
-  const auto id = warpPipelines ? threadIdx.x % C::THREADS : threadIdx.x;
+  const auto id = warpPipelines ? cuda::ptx::get_sreg_laneid() : threadIdx.x;
   const int groupElements = stages * C::THREADS * C::ELEMS_PER_THREAD;
   const auto offset = (blockIdx.x * groups + group) * groupElements;
   auto* groupWorkspace = workspace + group * C::PIPE_STAGES * C::THREADS * C::ELEMS_PER_THREAD;

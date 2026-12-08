@@ -4,15 +4,37 @@
 
 #ifndef PURLIN_MATH_CUH
 #define PURLIN_MATH_CUH
+#include "constants.cuh"
 #include "static_for.cuh"
+#include <cuda/functional>
 #include <cuda/std/limits>
 #include <cuda/utility>
 namespace purlin {
   enum class ReduceOp {
     add,
     mul,
-    max
+    max,
+    none,
+    min
   };
+
+  template<int arch, ReduceOp ro>
+  struct WarpReduce {
+    static_assert(ro == ReduceOp::add || ro == ReduceOp::min || ro == ReduceOp::max);
+
+    template<typename T>
+    __device__ __forceinline__
+    T operator()(T value) const {
+      purlin::static_for<cuda::ilog2(WARP_SIZE)>([&](auto step) {
+        const T other = __shfl_xor_sync(0xffffffff, value, 1 << step);
+        if constexpr (ro == ReduceOp::add) value += other;
+        else if constexpr (ro == ReduceOp::min) value = cuda::minimum<T>{}(value, other);
+        else value = cuda::maximum<T>{}(value, other);
+      });
+      return value;
+    }
+  };
+
   template<typename T, int N, int Alignment = sizeof(T) * N>
   struct alignas(Alignment) AlignedArray {
     T data[N];

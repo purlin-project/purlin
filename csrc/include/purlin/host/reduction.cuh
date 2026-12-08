@@ -1,15 +1,8 @@
 #ifndef PURLIN_HOST_REDUCTION_CUH
 #define PURLIN_HOST_REDUCTION_CUH
 #include <stdexcept>
-
+#include <purlin/base.cuh>
 namespace purlin {
-  // Deterministic uses rank-ordered unicast accumulation, even when multicast
-  // is available. Non-deterministic permits multimem without an ordering guarantee.
-  enum class ReductionMode {
-    nonDeterministic = 0,
-    deterministic = 1
-  };
-
   // Bridge runtime frontends to the compile-time host dispatch policy.
   template<typename F>
   inline void dispatchReductionMode(const ReductionMode mode, F&& operation) {
