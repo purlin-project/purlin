@@ -8,6 +8,21 @@
 #include "static_for.cuh"
 
 namespace purlin {
+  struct SNACInterface {
+    template<typename...>
+    __device__ __forceinline__
+    static void run(...) = delete;
+
+    // stage + notify
+    template<typename...>
+    __device__ __forceinline__
+    static void stage(...) = delete;
+
+    template<typename...>
+    __device__ __forceinline__
+    static void consume(...) = delete;
+  };
+
   enum class ConsumeOp {
     copy,
     reduce
@@ -109,9 +124,16 @@ namespace purlin {
     }
   };
 
-  template<typename PurlinAtom, typename TPolicy, ConsumeOp op,
-    DataLayout inputLayout, DataLayout outputLayout, ReduceOp ro = ReduceOp::add, Seam seam = Seam::none>
-  struct SNAC {
+  template<
+    typename PurlinAtom,
+    typename TPolicy,
+    ConsumeOp op,
+    DataLayout inputLayout,
+    DataLayout outputLayout,
+    ReduceOp ro = ReduceOp::add,
+    Seam seam = Seam::none
+  >
+  struct SNAC : SNACInterface {
     using AtomType = PurlinAtom;
     using CollType = TPolicy;
     static constexpr ConsumeOp OP = op;
@@ -456,7 +478,7 @@ namespace purlin {
     ReduceOp ro,
     Seam seam
   >
-  struct SNAC<PurlinAtom, CollectiveConfigLR, op, inputLayout, outputLayout, ro, seam> {
+  struct SNAC<PurlinAtom, CollectiveConfigLR, op, inputLayout, outputLayout, ro, seam> : SNACInterface {
     using Config = typename PurlinAtom::BaseConfig;
     using AtomType = PurlinAtom;
     using CollType = CollectiveConfigLR;
