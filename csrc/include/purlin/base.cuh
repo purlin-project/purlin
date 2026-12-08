@@ -45,12 +45,11 @@ namespace purlin {
     unicast
   };
   static constexpr size_t LAT_THRESHOLD_DEFAULT = 0;
-  template<int putBlocks, int gatherBlocks, size_t chunkSize,
+  template<int putBlocks, size_t chunkSize,
     size_t latencyThreshold = LAT_THRESHOLD_DEFAULT, StagingMode stagingMode = StagingMode::resident>
   struct CollectiveConfig {
     static_assert(putBlocks > 0 && chunkSize > 0);
-    static constexpr int PUT_BLOCKS = putBlocks;
-    static constexpr int GATHER_BLOCKS = gatherBlocks;
+    static constexpr int STAGE_BLOCKS = putBlocks;
     static constexpr size_t CHUNK_SIZE = chunkSize;
     static constexpr size_t LATENCY_THRESHOLD = latencyThreshold;
     static constexpr StagingMode STAGING_MODE = stagingMode;
@@ -254,14 +253,15 @@ namespace purlin {
   template<typename Args>
   inline constexpr bool isJaggedCopy = requires { requires Args::JAGGED; };
 
-  struct SingleCopyArgs : CopyArgs {
-    cuda::std::byte* const address;
+  template<typename Pointer, typename Divisor>
+  struct StridedCopyArgs : CopyArgs {
+    const Pointer address;
     const size_t stride;
-    const cuda::fast_mod_div<int> n;
+    const Divisor n;
     const size_t byteOffset = 0;
 
     __device__ __forceinline__
-    SingleCopyArgs withOffset(size_t bytes) const {
+    StridedCopyArgs withOffset(size_t bytes) const {
       return {.address = address, .stride = stride, .n = n,
               .byteOffset = byteOffset + bytes};
     }
@@ -271,9 +271,12 @@ namespace purlin {
       return (address + index * stride) + byteOffset;
     }
   };
+  using SingleCopyArgs = StridedCopyArgs<cuda::std::byte*, cuda::fast_mod_div<int>>;
+
+  template<typename SourceCount = int>
   struct MultiCopyArgs : CopyArgs {
     cuda::std::byte** const addresses;
-    const cuda::fast_mod_div<int> n;
+    const SourceCount n;
     const size_t byteOffset = 0;
 
     __device__ __forceinline__

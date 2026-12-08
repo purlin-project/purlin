@@ -332,10 +332,10 @@ struct purlin::Atom<900, Config_> {
     ReduceResult result,
     ReduceOp ro = ReduceOp::add,
     int mathArch = NARCH,
-    typename Dst, typename Src, typename Workspace
+    typename Dst, typename Src, typename SourceCount, typename Workspace
   >
   __device__ __forceinline__
-  static void reduce(Dst dst, Src src, size_t bytes, int n, Workspace workspace) {
+  static void reduce(Dst dst, Src src, size_t bytes, SourceCount n, Workspace workspace) {
     if constexpr (BaseConfig::MEMTYPE == MemType::multimem) {
       using Element = cuda::std::remove_pointer_t<Dst>;
       static_assert(multimemReducible<NARCH, Element, ro>());

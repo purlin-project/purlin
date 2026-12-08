@@ -234,7 +234,7 @@ namespace purlin::tendon {
     }
   };
 
-  template<typename Config, typename RedOp, typename Element, typename Src, bool predicated = false>
+  template<typename Config, typename RedOp, typename Element, typename Src, typename SourceCount, bool predicated = false>
   struct ReducePipelineOp : PipelineOperation {
     using VE = cuda::std::conditional_t<
       (Config::ALIGNMENT_BYTES > sizeof(Element)), typename PackedElement<Element>::type, Element>;
@@ -245,12 +245,12 @@ namespace purlin::tendon {
     using Accumulator = AlignedArray<AccumType, VECTOR_WIDTH>;
     using VERaw = DataToRawType<VE>::type;
     using Value = AlignedArray<VERaw, VECTOR_WIDTH>;
-    using Values = typename PipelineWorkspace<Config, Value>::Values;
+    using Values = PipelineWorkspace<Config, Value>::Values;
     static constexpr int STAGE_ELEMENTS = Config::STAGE_BYTES / sizeof(Value);
     static_assert(cuda::std::is_trivially_copyable_v<Value>);
 
     const Src& sources;
-    const cuda::fast_mod_div<unsigned> sourceCount;
+    const SourceCount& sourceCount;
     Value* __restrict__ destination;
     PipelineWorkspace<Config, Value> workspace;
     const size_t validVectors;
@@ -259,8 +259,8 @@ namespace purlin::tendon {
     int chunkIdx = 0;
 
     __device__ __forceinline__
-    ReducePipelineOp(Value* dst, const Src& src, int n, Value* shared, size_t vectors = 0) :
-      sources(src), sourceCount{static_cast<unsigned>(n)}, destination(dst), workspace{shared}, validVectors(vectors) {
+    ReducePipelineOp(Value* dst, const Src& src, const SourceCount& n, Value* shared, const size_t vectors = 0) :
+      sources(src), sourceCount(n), destination(dst), workspace{shared}, validVectors(vectors) {
       clearAccumulators();
     }
 
@@ -420,7 +420,8 @@ struct purlin::Atom<800, Config_> {
       if (stages == 0) return;
       tendon::PredicatedCopyOp<Config, VT, Source, Destination> operation{{srcArgs, dstArgs, shared}, jagged.vectors};
       Pipeline<Config>::run(stages < Config::PIPE_STAGES ? Config::PIPE_STAGES : stages, operation);
-    } else {
+    }
+    else {
       const int peers = srcArgs.n;
       const size_t fullTiles = bytes / Config::STAGE_BYTES;
       const size_t fullStages = fullTiles * peers;
@@ -450,14 +451,15 @@ struct purlin::Atom<800, Config_> {
     int mathArch = NARCH,
     typename Dst,
     typename Src,
+    typename SourceCount,
     typename Workspace
   >
   __device__ __forceinline__
-  static void reduce(Dst dst, Src src, size_t bytes, int n, Workspace workspace) {
+  static void reduce(Dst dst, Src src, size_t bytes, SourceCount n, Workspace workspace) {
     static_assert(result == ReduceResult::unicast);
     using Element = cuda::std::remove_pointer_t<Dst>;
     using RedOp = typename LoweredReduceOp<ro, mathArch>::type;
-    using Operation = tendon::ReducePipelineOp<Config, RedOp, Element, Src>;
+    using Operation = tendon::ReducePipelineOp<Config, RedOp, Element, Src, SourceCount>;
     using Value = typename Operation::Value;
     auto* out = reinterpret_cast<Value*>(dst);
     void* shared = workspace;
@@ -472,7 +474,7 @@ struct purlin::Atom<800, Config_> {
     const size_t vectors = (bytes - pipelineBytes) / sizeof(Value);
     if (vectors == 0) return;
     const auto tailSrc = tendon::OffsetSources{src, pipelineBytes};
-    using TailOp = tendon::ReducePipelineOp<Config, RedOp, Element, decltype(tailSrc), true>;
+    using TailOp = tendon::ReducePipelineOp<Config, RedOp, Element, decltype(tailSrc), SourceCount, true>;
     TailOp tail{out + pipelineBytes / sizeof(Value), tailSrc, n, static_cast<Value*>(shared), vectors};
     const int stages = static_cast<int>(cuda::ceil_div(vectors, Operation::STAGE_ELEMENTS)) * n;
     Pipeline<Config>::run(stages < Config::PIPE_STAGES ? Config::PIPE_STAGES : stages, tail);

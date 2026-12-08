@@ -73,15 +73,13 @@ namespace purlin {
       }
     }
   }
-  // Three world-sized arrays follow the header for peer ranks, start offsets and vector counts.
   struct ActiveSet {
+    size_t nextRefreshRound;
     int count, uniformBytes, logicalStages;
-
     __device__ __forceinline__ int* peers() { return reinterpret_cast<int*>(this + 1); }
     __device__ __forceinline__ int* starts(int world) { return peers() + world; }
     __device__ __forceinline__ int* vectors(int world) { return starts(world) + world; }
   };
-
   template<typename Pointer>
   struct ShardArgs : CopyArgs {
     Pointer base;
@@ -142,7 +140,7 @@ namespace purlin {
     static constexpr int stageVectors = Config::THREADS * Config::ELEMS_PER_THREAD;
 
     struct Window {
-      size_t chunk, stride;
+      size_t stride;
       cuda::fast_mod_div<size_t> slots{1};
     };
 
@@ -192,23 +190,22 @@ namespace purlin {
         }
       }
 
-      Window window{TPolicy::CHUNK_SIZE, args.bytes};
+      Window window{.stride = args.bytes};
       if constexpr (cyclic) {
         const size_t capacity = scattered || seam == Seam::tail ? ctx.stagingTRSize / ctx.world_l : ctx.stagingTRSize;
-        const size_t alignedCapacity = capacity / alignment * alignment;
-        if (window.chunk > alignedCapacity) window.chunk = alignedCapacity;
-        const size_t slots = capacity / window.chunk;
-        window.slots = cuda::fast_mod_div<size_t>{slots < MAX_CHUNKS ? slots : MAX_CHUNKS};
-        window.stride = static_cast<size_t>(window.slots) * window.chunk;
+        const size_t slots = cuda::ceil_div(capacity, TPolicy::CHUNK_SIZE);
+        //asserts(slots <= MAX_CHUNKS)
+        window.slots = cuda::fast_mod_div{slots};
+        window.stride = slots * TPolicy::CHUNK_SIZE;
       }
 
-      constexpr int puts = seam == Seam::tail ? 0 : TPolicy::PUT_BLOCKS;
+      constexpr int puts = seam == Seam::tail ? 0 : TPolicy::STAGE_BLOCKS;
       if (args.bIdx < puts) {
         stage(args.forGroup(0, puts), ctx, epoch, window);
       } else {
         consume<Element>(args.forGroup(puts, static_cast<int>(args.blocks) - puts), ctx, epoch, window);
       }
-      const auto next = chunkedNextEpoch(epoch.epoch, cuda::ceil_div(maxBytes, window.chunk));
+      const auto next = chunkedNextEpoch(epoch.epoch, cuda::ceil_div(maxBytes, TPolicy::CHUNK_SIZE));
       markEpoch<PurlinAtom>(ctx, cta, args.collBlocks, next);
       if constexpr (variable && !transposedV) {
         awaitVarlenSignal<PurlinAtom>(ctx, epoch.senseBit, epoch.nextEpoch, cta);
@@ -216,25 +213,28 @@ namespace purlin {
     }
 
     __device__ __forceinline__
-    static void activeSetRefresh(ActiveSet& active, const size_t* sizes, const Context& ctx,
-      size_t offset, size_t chunk, const SnacArgs<int>& args, Byte** sources = nullptr) {
+    static size_t activeSetRefresh(ActiveSet& active, const size_t* sizes, const Context& ctx,
+      const size_t round, const size_t offset, const size_t chunk, const SnacArgs<int>& args, Byte** sources = nullptr) {
+      constexpr size_t never = cuda::std::numeric_limits<size_t>::max();
       if (threadIdx.x < WARP_SIZE) {
         const auto lane = cuda::ptx::get_sreg_laneid();
-        int count = 0, lo = cuda::std::numeric_limits<int>::max(), hi = 0, last = -1;
+        size_t minRemaining = never;
+        int count = 0, hi = 0, last = -1;
         for (int first = 0; first < ctx.world; first += WARP_SIZE) {
           const int peer = first + lane;
           const size_t size = peer < ctx.world ? sizes[peer] : 0;
           const unsigned mask = __ballot_sync(0xffffffff, size > offset);
           if (size > offset) {
             const int i = count + __popc(mask & ((1u << lane) - 1));
-            const int bytes = static_cast<int>(size - offset < chunk ? size - offset : chunk);
+            const size_t remaining = size - offset;
+            const int bytes = static_cast<int>(remaining < chunk ? remaining : chunk);
             const auto [slice, start] = partition<alignment>(bytes, args.blocks, args.bIdx);
             const int vectors = slice / Config::ALIGNMENT_BYTES;
             active.peers()[i] = peer;
             active.starts(ctx.world)[i] = start;
             active.vectors(ctx.world)[i] = vectors;
             if (sources) sources[i] = ctx.staging[peer];
-            lo = bytes < lo ? bytes : lo;
+            minRemaining = remaining < minRemaining ? remaining : minRemaining;
             hi = bytes > hi ? bytes : hi;
             if (vectors) {
               // Order by tile, then compact shard. The final batch width is known after the scan.
@@ -244,16 +244,21 @@ namespace purlin {
           }
           count += __popc(mask);
         }
-        lo = WarpReduce<PurlinAtom::NARCH, ReduceOp::min>{}(lo);
+        minRemaining = WarpReduce<PurlinAtom::NARCH, ReduceOp::min>{}(minRemaining);
         hi = WarpReduce<PurlinAtom::NARCH, ReduceOp::max>{}(hi);
         last = WarpReduce<PurlinAtom::NARCH, ReduceOp::max>{}(last);
         if (!lane) {
+          // Refresh when the shortest active peer reaches its partial chunk or drops out.
+          const size_t fullRounds = minRemaining / chunk;
+          active.nextRefreshRound = count == 0 ? never : round + (fullRounds ? fullRounds : 1);
+          const int lo = static_cast<int>(minRemaining < chunk ? minRemaining : chunk);
           active.count = count;
           active.uniformBytes = lo == hi ? hi : -1;
           active.logicalStages = last < 0 ? 0 : (last / MAX_RANKS_PER_DOMAIN) * count + last % MAX_RANKS_PER_DOMAIN + 1;
         }
       }
       __syncthreads();
+      return active.nextRefreshRound;
     }
 
     __device__ __forceinline__
@@ -264,11 +269,14 @@ namespace purlin {
       auto* active = variableShards ? reinterpret_cast<ActiveSet*>(offsets + ctx.world) : nullptr;
       if constexpr (variableShards) prefixSum(sizes, offsets, ctx.world);
       auto* staging = ctx.staging[ctx.rank] + epoch.trStagingPrefix;
-      for (size_t round = 0, offset = 0; offset < extent; ++round, offset += w.chunk) {
+      size_t nextRefreshRound = 0;
+      for (size_t round = 0, offset = 0; offset < extent; ++round, offset += TPolicy::CHUNK_SIZE) {
         const size_t slot = cyclic ? round % w.slots : round;
         const uint64_t flag = epoch.nextEpoch + round;
         if constexpr (variableShards) {
-          activeSetRefresh(*active, sizes, ctx, offset, w.chunk, args);
+          if (round == nextRefreshRound) {
+            nextRefreshRound = activeSetRefresh(*active, sizes, ctx, round, offset, TPolicy::CHUNK_SIZE, args);
+          }
         }
         const int peers = variableShards ? active->count : static_cast<int>(ctx.world);
         if constexpr (cyclic) {
@@ -283,25 +291,35 @@ namespace purlin {
             __syncthreads();
           }
         }
-
-        ShardArgs<const Byte*> src{.base = args.src + offset, .stride = args.bytes,
-          .offsets = offsets, .peers = variableShards ? active->peers() : nullptr,
-          .starts = variableShards ? active->starts(ctx.world) : nullptr,
-          .n = cuda::fast_mod_div<int>{scattered ? peers : 1}};
-        ShardArgs<Byte*> dst{.base = staging + slot * w.chunk, .stride = w.stride,
-          .offsets = variableShards && !cyclic ? offsets : nullptr, .peers = src.peers, .starts = src.starts, .n = src.n};
-        if (variableShards && active->uniformBytes < 0) {
-          PurlinAtom::copy(dst, JaggedCopyArgs{src, active->vectors(ctx.world), active->logicalStages}, 0, args.workspace);
-        } else if constexpr (variableShards) {
-          PurlinAtom::copy(dst, src, active->vectors(ctx.world)[0] * Config::ALIGNMENT_BYTES, args.workspace);
-        } else {
-          const auto [bytes, start] = partition<alignment>(extent - offset < w.chunk ? extent - offset : w.chunk,
-                                                            args.blocks, args.bIdx);
-          PurlinAtom::copy(dst.withOffset(start), src.withOffset(start), bytes, args.workspace);
+        const Byte* srcBase = args.src + offset;
+        Byte* dstBase = staging + slot * TPolicy::CHUNK_SIZE;
+        if constexpr (variableShards) {
+          ShardArgs src{.base = srcBase, .stride = args.bytes, .offsets = offsets,
+            .peers = active->peers(), .starts = active->starts(ctx.world), .n = cuda::fast_mod_div<int>{peers}};
+          ShardArgs dst{.base = dstBase, .stride = w.stride, .offsets = cyclic ? nullptr : offsets,
+            .peers = src.peers, .starts = src.starts, .n = src.n};
+          if (active->uniformBytes < 0) {
+            PurlinAtom::copy(dst, JaggedCopyArgs{src, active->vectors(ctx.world), active->logicalStages}, 0, args.workspace);
+          } else {
+            PurlinAtom::copy(dst, src, active->vectors(ctx.world)[0] * Config::ALIGNMENT_BYTES, args.workspace);
+          }
+        }
+        else {
+          const size_t remaining = extent - offset;
+          const auto [bytes, start] = partition<alignment>(
+            remaining < TPolicy::CHUNK_SIZE ? remaining : TPolicy::CHUNK_SIZE, args.blocks, args.bIdx);
+          if constexpr (scattered) {
+            StridedCopyArgs src{.address = srcBase + start, .stride = args.bytes, .n = ctx.world};
+            StridedCopyArgs dst{.address = dstBase + start, .stride = w.stride, .n = ctx.world};
+            PurlinAtom::copy(dst, src, bytes, args.workspace);
+          } else {
+            PurlinAtom::copy(dstBase + start, srcBase + start, bytes, args.workspace);
+          }
         }
         __syncthreads();
+        // notify
         if (threadIdx.x < WARP_SIZE && lastArrival(ctx.putCounter + slot, args.blocks)) {
-          for (int i = cuda::ptx::get_sreg_laneid(); i < peers; i += WARP_SIZE) {
+          for (int i = static_cast<int>(cuda::ptx::get_sreg_laneid()); i < peers; i += WARP_SIZE) {
             const int peer = variableShards ? active->peers()[i] : i;
             signalOne(ctx.signals[peer] + ctx.rank, flag);
           }
@@ -323,26 +341,29 @@ namespace purlin {
       auto* active = variableCopy ? reinterpret_cast<ActiveSet*>(offsets + ctx.world) : nullptr;
       if constexpr (variableCopy) {
         prefixSum(args.sizes, offsets, ctx.world);
-      } else if constexpr (op == ConsumeOp::copy || !multimem) {
+      }
+      else if constexpr (op == ConsumeOp::copy || !multimem) {
         for (int peer = threadIdx.x; peer < ctx.world; peer += Config::THREADS) {
           const size_t shard = seam == Seam::tail ? peer * w.stride : 0;
           sources[peer] = ctx.staging[localGather ? ctx.rank : peer] + shard;
         }
       }
-      for (size_t round = 0, offset = 0; offset < extent; ++round, offset += w.chunk) {
-        const size_t bytes = extent - offset < w.chunk ? extent - offset : w.chunk;
+      size_t nextRefreshRound = 0;
+      for (size_t round = 0, offset = 0; offset < extent; ++round, offset += TPolicy::CHUNK_SIZE) {
+        const size_t bytes = extent - offset < TPolicy::CHUNK_SIZE ? extent - offset : TPolicy::CHUNK_SIZE;
         const size_t slot = cyclic ? round % w.slots : round;
-        const size_t base = epoch.trStagingPrefix + region + slot * w.chunk;
+        const size_t base = epoch.trStagingPrefix + region + slot * TPolicy::CHUNK_SIZE;
         const uint64_t flag = epoch.nextEpoch + round;
         if constexpr (variableCopy) {
-          activeSetRefresh(*active, args.sizes, ctx, offset, w.chunk, args, sources);
+          if (round == nextRefreshRound) {
+            nextRefreshRound = activeSetRefresh(*active, args.sizes, ctx, round, offset, TPolicy::CHUNK_SIZE, args, sources);
+          }
         }
         const int peers = variableCopy ? active->count : static_cast<int>(ctx.world);
         for (int i = threadIdx.x; i < peers; i += Config::THREADS) {
           waitUntilAtLeast(ready + (variableCopy ? active->peers()[i] : i), flag);
         }
         __syncthreads();
-
         if constexpr (op == ConsumeOp::reduce) {
           const auto [slice, start] = partition<alignment>(bytes, args.blocks, args.bIdx);
           auto* result = args.dst + offset;
@@ -354,23 +375,29 @@ namespace purlin {
             constexpr auto store = seam == Seam::head ? ReduceResult::multicast : ReduceResult::unicast;
             PurlinAtom::template reduce<store, ro>(dst, ctx.mcStagingTR + base + start, slice, peers, args.workspace);
           } else {
-            const MultiCopyArgs src{.addresses = sources, .n = cuda::fast_mod_div<int>{peers}, .byteOffset = base + start};
-            PurlinAtom::template reduce<ReduceResult::unicast, ro>(dst, src, slice, peers, args.workspace);
+            const MultiCopyArgs src{.addresses = sources, .byteOffset = base + start};
+            PurlinAtom::template reduce<ReduceResult::unicast, ro>(dst, src, slice, ctx.world, args.workspace);
           }
         }
-        else if (variableCopy && active->uniformBytes < 0) {
-          const ShardArgs<Byte**> src{.base = sources, .starts = active->starts(ctx.world),
-            .n = cuda::fast_mod_div<int>{peers}, .byteOffset = base};
-          const ShardArgs<Byte*> dst{.base = args.dst + offset, .offsets = offsets,
-            .peers = active->peers(), .starts = src.starts, .n = src.n};
-          PurlinAtom::copy(dst, JaggedCopyArgs{src, active->vectors(ctx.world), active->logicalStages}, 0, args.workspace);
+        else if constexpr (variableCopy) {
+          if (active->uniformBytes < 0) {
+            const ShardArgs<Byte**> src{.base = sources, .starts = active->starts(ctx.world),
+              .n = cuda::fast_mod_div<int>{peers}, .byteOffset = base};
+            const ShardArgs<Byte*> dst{.base = args.dst + offset, .offsets = offsets,
+              .peers = active->peers(), .starts = src.starts, .n = src.n};
+            PurlinAtom::copy(dst, JaggedCopyArgs{src, active->vectors(ctx.world), active->logicalStages}, 0, args.workspace);
+          } else {
+            const auto [slice, start] = partition<alignment>(static_cast<size_t>(active->uniformBytes), args.blocks, args.bIdx);
+            const MultiCopyArgs src{.addresses = sources, .n = cuda::fast_mod_div<int>{peers}, .byteOffset = base + start};
+            const ShardArgs<Byte*> dst{.base = args.dst + offset + start, .offsets = offsets,
+              .peers = active->peers(), .n = src.n};
+            PurlinAtom::copy(dst, src, slice, args.workspace);
+          }
         }
         else {
-          const size_t shardBytes = variableCopy ? static_cast<size_t>(active->uniformBytes) : bytes;
-          const auto [slice, start] = partition<alignment>(shardBytes, args.blocks, args.bIdx);
-          const MultiCopyArgs src{.addresses = sources, .n = cuda::fast_mod_div<int>{peers}, .byteOffset = base + start};
-          const ShardArgs<Byte*> dst{.base = args.dst + offset + start, .stride = args.bytes, .offsets = offsets,
-            .peers = variableCopy ? active->peers() : nullptr, .n = src.n};
+          const auto [slice, start] = partition<alignment>(bytes, args.blocks, args.bIdx);
+          const MultiCopyArgs src{.addresses = sources, .n = ctx.world, .byteOffset = base + start};
+          const StridedCopyArgs dst{.address = args.dst + offset + start, .stride = args.bytes, .n = ctx.world};
           PurlinAtom::copy(dst, src, slice, args.workspace);
         }
 
@@ -378,7 +405,7 @@ namespace purlin {
           __syncthreads();
           auto* counter = op == ConsumeOp::reduce ? ctx.redCounter : ctx.consumedCounter;
           if (threadIdx.x < WARP_SIZE && lastArrival(counter + slot, args.blocks)) {
-            for (int i = cuda::ptx::get_sreg_laneid(); i < peers; i += WARP_SIZE) {
+            for (int i = static_cast<int>(cuda::ptx::get_sreg_laneid()); i < peers; i += WARP_SIZE) {
               const int peer = variableCopy ? active->peers()[i] : i;
               auto* signal = seam == Seam::head ? ctx.gatherSignals[peer] + ctx.rank :
                 localGather ? ctx.consumedSignals[ctx.rank] + peer : ctx.consumedSignals[peer] + ctx.rank;
@@ -732,13 +759,16 @@ namespace purlin {
       }
     };
   };
+
   template<typename S, Seam seam>
   struct WithSeam;
+
   template<typename PurlinAtom, typename TPolicy, ConsumeOp op, DataLayout inputLayout,
     DataLayout outputLayout, ReduceOp ro, Seam was, Seam seam>
   struct WithSeam<SNAC<PurlinAtom, TPolicy, op, inputLayout, outputLayout, ro, was>, seam> {
     using type = SNAC<PurlinAtom, TPolicy, op, inputLayout, outputLayout, ro, seam>;
   };
+
   template<typename A, typename B>
   struct Compose {
     static_assert(A::SEAM == Seam::none && B::SEAM == Seam::none);
@@ -767,12 +797,7 @@ namespace purlin {
     template<typename Element, typename BT>
     __device__ __forceinline__
     static void run(const SnacArgs<BT> &args, const Context &ctx) {
-      int heads;
-      if constexpr (regimeOf<TPolicy> == Regime::latency) {
-        heads = args.headBlocks;
-      } else {
-        heads = static_cast<int>(args.blocks) - TPolicy::GATHER_BLOCKS;
-      }
+      const auto heads = args.headBlocks;
       const bool head = args.bIdx < heads;
       auto group = head ? args.forGroup(0, heads) : args.forGroup(heads, static_cast<int>(args.blocks) - heads);
       if constexpr (regimeOf<TPolicy> == Regime::throughput) group.bytes /= ctx.world_l;

@@ -31,7 +31,7 @@ namespace purlin {
       ctx.epochs[i] = flag;
     }
   }
-  // forcing the update value to be odd is necessary to ensure the epoch % 2 always alternates
+  // forcing the update value to be odd is necessary to ensure epoch % 2 always alternates
   __device__ __forceinline__
   static uint64_t chunkedNextEpoch(const uint64_t& epoch, const uint64_t& advance) {
     return epoch + (advance | 1);
@@ -53,8 +53,7 @@ namespace purlin {
       :: "l"(signal), "l"(v) : "memory");
   }
   __device__ __forceinline__
-  static bool lastArrival(uint32_t* __restrict__ const& counter,
-    const int blockSetSize) {
+  static bool lastArrival(uint32_t* __restrict__ const& counter, const int blockSetSize) {
     int last = blockSetSize == 1 ? 1 : 0;
     // below lets the compiler avoid emitting some warp collective instructions
     const auto laneId = cuda::ptx::get_sreg_laneid();

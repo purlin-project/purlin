@@ -66,7 +66,7 @@ namespace purlin {
     constexpr auto kS = reductionSmemBytes<PurlinAtom>;
     constexpr int gather = path == AllReducePath::composed ? TPolicy::GATHER_BLOCKS : 0;
     const size_t shard = path == AllReducePath::composed ? bytes / ctx.world_l : bytes;
-    const int blocks = getTRBlocks<PurlinAtom>(shard, TPolicy::PUT_BLOCKS + gather);
+    const int blocks = getTRBlocks<PurlinAtom>(shard, TPolicy::STAGE_BLOCKS + gather);
     const Args kArgs{
       .src = src,
       .dst = dst,
@@ -121,7 +121,7 @@ namespace purlin {
     using Config = Configuration<Policy::THREADS, alignment, depth, Policy::STAGE_EXTENT,
       Policy::UNROLL_FACTOR, Policy::WORLD_UNROLL>;
     using AtomTR = Atom<NArch, Config>;
-    constexpr int puts = Policy::PUT_BLOCKS;
+    constexpr int puts = Policy::STAGE_BLOCKS;
     constexpr int gathers = Policy::GATHER_BLOCKS < consumerLimit<AtomTR> ? Policy::GATHER_BLOCKS : consumerLimit<AtomTR>;
     const bool composed = World != 2 && bytes % (static_cast<size_t>(ctx.world) * Config::GMEM_ACCESS_ALIGNMENT_BYTES) == 0;
     const auto launch = [&]<size_t chunk, StagingMode staging, int mmDepth> {

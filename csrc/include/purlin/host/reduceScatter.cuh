@@ -54,7 +54,7 @@ namespace purlin {
     cuda::std::byte* __restrict__ const& dst, const size_t& bytes, const Context& ctx,
     const size_t* __restrict__ sizes, cudaStream_t stream) {
     constexpr auto kS = reductionSmemBytes<PurlinAtom>;
-    constexpr auto putBlocks = TPolicy::PUT_BLOCKS;
+    constexpr auto putBlocks = TPolicy::STAGE_BLOCKS;
     const auto blocks = getTRBlocks<PurlinAtom>(bytes, putBlocks);
     launchReduceScatterKernel<InputLayout, PurlinAtom, Element, TPolicy, kS, ro>
       (src, dst, bytes, ctx, sizes, blocks, stream);
@@ -92,11 +92,11 @@ namespace purlin {
     constexpr int depth = Policy::CHUNKED_PIPE_STAGES > 0 ? Policy::CHUNKED_PIPE_STAGES : Policy::PIPE_STAGES;
     using Config = Configuration<Policy::THREADS, alignment, depth, Policy::STAGE_EXTENT,
       Policy::UNROLL_FACTOR, Policy::WORLD_UNROLL, isVariable(InputLayout) ? alignment : MAX_ACCESS_ALIGNMENT>;
-    using Resident = CollectiveConfig<Policy::PUT_BLOCKS, UNUSED, Policy::CHUNK_SIZE>;
+    using Resident = CollectiveConfig<Policy::STAGE_BLOCKS, UNUSED, Policy::CHUNK_SIZE>;
     const size_t total = isVariable(InputLayout) ? ctx.vState.totalBytes : bytes * static_cast<int>(ctx.world);
     if (total > ctx.stagingTRSize) {
       constexpr size_t chunk = Policy::CYCLIC_CHUNK_SIZE ? Policy::CYCLIC_CHUNK_SIZE : Policy::CHUNK_SIZE;
-      using Cyclic = CollectiveConfig<Policy::PUT_BLOCKS, UNUSED, chunk, 0, StagingMode::cyclic>;
+      using Cyclic = CollectiveConfig<Policy::STAGE_BLOCKS, UNUSED, chunk, 0, StagingMode::cyclic>;
       using CyclicConfig = Configuration<Policy::THREADS, alignment,
         (Policy::CYCLIC_PIPE_STAGES > 0 ? Policy::CYCLIC_PIPE_STAGES : depth), Policy::STAGE_EXTENT,
         Policy::UNROLL_FACTOR, Policy::WORLD_UNROLL, isVariable(InputLayout) ? alignment : MAX_ACCESS_ALIGNMENT>;

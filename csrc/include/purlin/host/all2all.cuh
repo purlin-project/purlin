@@ -98,7 +98,7 @@ namespace purlin {
     using Config = Configuration<Policy::THREADS, alignment, depth, Policy::STAGE_EXTENT,
       Policy::UNROLL_FACTOR, Policy::WORLD_UNROLL, isVariable(InputLayout) ? alignment : MAX_ACCESS_ALIGNMENT>;
     using AtomTR = Atom<NArch, Config>;
-    constexpr int puts = Policy::PUT_BLOCKS;
+    constexpr int puts = Policy::STAGE_BLOCKS;
     const size_t total = isVariable(InputLayout) ? ctx.vState.totalOutBytes : bytes * static_cast<int>(ctx.world);
     const int blocks = getTRBlocks<AtomTR>(total, puts);
     if constexpr (isVariable(InputLayout)) {
