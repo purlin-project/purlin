@@ -53,7 +53,7 @@ namespace purlin {
       .blocks = cuda::fast_mod_div<long int>{blocks},
       .headBlocks = headBlocks
     };
-    allReduceKernel<PurlinAtom, Element, CollectiveConfigLR, path, ro>
+    allReduceKernel<PurlinAtom, Element, PolicyLR, path, ro>
       <<<blocks, PurlinAtom::THREADS, 0, stream>>>(kArgs, ctx);
   }
 
@@ -125,7 +125,7 @@ namespace purlin {
     constexpr int gathers = Policy::GATHER_BLOCKS < consumerLimit<AtomTR> ? Policy::GATHER_BLOCKS : consumerLimit<AtomTR>;
     const bool composed = World != 2 && bytes % (static_cast<size_t>(ctx.world) * Config::GMEM_ACCESS_ALIGNMENT_BYTES) == 0;
     const auto launch = [&]<size_t chunk, StagingMode staging, int mmDepth> {
-      using Schedule = CollectiveConfig<puts, gathers, chunk, 0, staging>;
+      using Schedule = TransformationPolicy<puts, gathers, chunk, 0, staging>;
       if constexpr (mode == ReductionMode::nonDeterministic && multimemReducible<NArch, Element, ro>()) {
         if (composed && ctx.mcStagingTR) {
           using MM = Atom<NArch, WithMultimem<Config, mmDepth>>;

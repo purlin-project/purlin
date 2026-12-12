@@ -100,8 +100,8 @@ void a2aHost(const bench::KernelOptions& options) {
   using PurlinAtomLR = purlin::Atom<nArch, LRConfig>;
   using PurlinAtomTR = purlin::Atom<nArch, TRConfig>;
   using PurlinAtomTR128 = purlin::Atom<nArch, TR128Config>;
-  using Resident = purlin::CollectiveConfig<PUT_BLOCKS, purlin::UNUSED, CHUNK_SIZE>;
-  using Cyclic = purlin::CollectiveConfig<PUT_BLOCKS, purlin::UNUSED, CHUNK_SIZE, 0, purlin::StagingMode::cyclic>;
+  using Resident = purlin::TransformationPolicy<PUT_BLOCKS, purlin::UNUSED, CHUNK_SIZE>;
+  using Cyclic = purlin::TransformationPolicy<PUT_BLOCKS, purlin::UNUSED, CHUNK_SIZE, 0, purlin::StagingMode::cyclic>;
   constexpr auto smem = PurlinAtomTR::COPY_PIPELINE_SMEM_BYTES;
   constexpr auto smem128 = PurlinAtomTR128::COPY_PIPELINE_SMEM_BYTES;
   const auto configure = [&]<typename Policy> {
@@ -149,7 +149,7 @@ void a2aHost(const bench::KernelOptions& options) {
     const bool use128 = world >= 4 && localBytes <= CHUNK_SIZE && localBytes >= t128Lower && localBytes <= t128Higher;
     const auto operation = [&] {
       if (isLR) {
-        all2all<PurlinAtomLR, purlin::CollectiveConfigLR>
+        all2all<PurlinAtomLR, purlin::PolicyLR>
           <<<blocks, PurlinAtomLR::THREADS, 0, stream>>>(kArgs, ctx);
         return;
       }

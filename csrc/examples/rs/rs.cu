@@ -96,8 +96,8 @@ void rsHost(const bench::KernelOptions& options) {
   }
   using PurlinAtomLR = purlin::Atom<nArch, LRConfig>;
   using PurlinAtomTR = purlin::Atom<nArch, TRConfig>;
-  using Resident = purlin::CollectiveConfig<PUT_BLOCKS, purlin::UNUSED, CHUNK_SIZE>;
-  using Cyclic = purlin::CollectiveConfig<PUT_BLOCKS, purlin::UNUSED, CHUNK_SIZE, 0, purlin::StagingMode::cyclic>;
+  using Resident = purlin::TransformationPolicy<PUT_BLOCKS, purlin::UNUSED, CHUNK_SIZE>;
+  using Cyclic = purlin::TransformationPolicy<PUT_BLOCKS, purlin::UNUSED, CHUNK_SIZE, 0, purlin::StagingMode::cyclic>;
   constexpr auto smem = purlin::reductionSmemBytes<PurlinAtomTR>;
   const auto configure = [&]<typename Policy> {
     bench::configureKernel(reduceScatter<PurlinAtomTR, DataType, Policy>, smem, prop);
@@ -143,7 +143,7 @@ void rsHost(const bench::KernelOptions& options) {
     };
     const auto operation = [&] {
       if (isLR) {
-        reduceScatter<PurlinAtomLR, DataType, purlin::CollectiveConfigLR>
+        reduceScatter<PurlinAtomLR, DataType, purlin::PolicyLR>
           <<<blocks, PurlinAtomLR::THREADS, 0, stream>>>(kArgs, ctx);
         return;
       }

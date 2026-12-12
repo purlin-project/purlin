@@ -88,7 +88,7 @@ namespace purlin {
         using PurlinAtomLR = Atom<NArch, LRConfig>;
         const int peers = static_cast<int>(ctx.world);
         const int blocks = getLRCopyBlocks<PurlinAtomLR::THREADS>(bytes, bytes * peers, peers);
-        launchAll2AllKernel<InputLayout, PurlinAtomLR, CollectiveConfigLR>
+        launchAll2AllKernel<InputLayout, PurlinAtomLR, PolicyLR>
           (src, dst, bytes, inSplits, outSplits, ctx, blocks, stream);
         return;
       }
@@ -102,14 +102,14 @@ namespace purlin {
     const size_t total = isVariable(InputLayout) ? ctx.vState.totalOutBytes : bytes * static_cast<int>(ctx.world);
     const int blocks = getTRBlocks<AtomTR>(total, puts);
     if constexpr (isVariable(InputLayout)) {
-      using PolicyV = CollectiveConfig<puts, UNUSED, Policy::CHUNK_SIZE, latencyThreshold, StagingMode::cyclic>;
+      using PolicyV = TransformationPolicy<puts, UNUSED, Policy::CHUNK_SIZE, latencyThreshold, StagingMode::cyclic>;
       launchAll2AllKernel<InputLayout, AtomTR, PolicyV>(src, dst, bytes, inSplits, outSplits, ctx, blocks, stream);
     } else if (total > ctx.stagingTRSize) {
       constexpr size_t chunk = Policy::CYCLIC_CHUNK_SIZE ? Policy::CYCLIC_CHUNK_SIZE : Policy::CHUNK_SIZE;
-      using Cyclic = CollectiveConfig<puts, UNUSED, chunk, 0, StagingMode::cyclic>;
+      using Cyclic = TransformationPolicy<puts, UNUSED, chunk, 0, StagingMode::cyclic>;
       launchAll2AllKernel<InputLayout, AtomTR, Cyclic>(src, dst, bytes, inSplits, outSplits, ctx, blocks, stream);
     } else {
-      using Resident = CollectiveConfig<puts, UNUSED, Policy::CHUNK_SIZE>;
+      using Resident = TransformationPolicy<puts, UNUSED, Policy::CHUNK_SIZE>;
       launchAll2AllKernel<InputLayout, AtomTR, Resident>(src, dst, bytes, inSplits, outSplits, ctx, blocks, stream);
     }
   }

@@ -93,7 +93,7 @@ namespace purlin {
       const size_t copyBytes = totalBytes - (inPlace ? bytes : 0);
       const int peers = static_cast<int>(ctx.world) - static_cast<int>(inPlace);
       const int blocks = getLRCopyBlocks<PurlinAtomLR::THREADS>(dispatchBytes, (bytes > copyBytes ? bytes : copyBytes), peers);
-      launchAllGatherKernel<InputLayout, PurlinAtomLR, CollectiveConfigLR>
+      launchAllGatherKernel<InputLayout, PurlinAtomLR, PolicyLR>
         (src, dst, bytes, ctx, sizes, blocks, stream);
       return;
     }
@@ -102,10 +102,10 @@ namespace purlin {
     using Config = Configuration<Policy::THREADS, alignment, depth, Policy::STAGE_EXTENT,
       Policy::UNROLL_FACTOR, Policy::WORLD_UNROLL, isVariable(InputLayout) ? alignment : MAX_ACCESS_ALIGNMENT>;
     using AtomTR = Atom<NArch, Config>;
-    using Resident = CollectiveConfig<Policy::STAGE_BLOCKS, UNUSED, Policy::CHUNK_SIZE>;
+    using Resident = TransformationPolicy<Policy::STAGE_BLOCKS, UNUSED, Policy::CHUNK_SIZE>;
     if (dispatchBytes > ctx.stagingTRSize) {
       constexpr size_t chunk = Policy::CYCLIC_CHUNK_SIZE ? Policy::CYCLIC_CHUNK_SIZE : Policy::CHUNK_SIZE;
-      using Cyclic = CollectiveConfig<Policy::STAGE_BLOCKS, UNUSED, chunk, 0, StagingMode::cyclic>;
+      using Cyclic = TransformationPolicy<Policy::STAGE_BLOCKS, UNUSED, chunk, 0, StagingMode::cyclic>;
       launchAllGatherThroughput<InputLayout, AtomTR, Cyclic>(src, dst, bytes, ctx, sizes, stream);
       return;
     }

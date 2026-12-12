@@ -154,8 +154,8 @@ namespace purlin {
     static constexpr bool multimem = Config::MEMTYPE == MemType::multimem;
     static constexpr bool variableShards = variable && scattered;
     static constexpr bool variableCopy = variable && op == ConsumeOp::copy;
-    static constexpr int stageTableOffset = alignUp(PurlinAtom::COPY_PIPELINE_SMEM_BYTES, alignof(size_t));
-    static constexpr int consumeTableOffset = alignUp(op == ConsumeOp::copy ? PurlinAtom::COPY_PIPELINE_SMEM_BYTES :
+    static constexpr int stageTableOffset = cuda::round_up(PurlinAtom::COPY_PIPELINE_SMEM_BYTES, SMEM_ALIGNMENT);
+    static constexpr int consumeTableOffset = cuda::round_up(op == ConsumeOp::copy ? PurlinAtom::COPY_PIPELINE_SMEM_BYTES :
       PurlinAtom::RED_PIPELINE_SMEM_BYTES, alignof(Byte*));
     static constexpr int alignment = Config::GMEM_ACCESS_ALIGNMENT_BYTES;
     static_assert(TPolicy::CHUNK_SIZE % alignment == 0);
@@ -173,7 +173,7 @@ namespace purlin {
         + (variableCopy ? activeBytes : 0);
       const int chunked = stage > consume ? stage : consume;
       if constexpr (transposedV && TPolicy::LATENCY_THRESHOLD > 0) {
-        using Packets = SNAC<PurlinAtom, CollectiveConfigLR, op, inputLayout, outputLayout, ro>;
+        using Packets = SNAC<PurlinAtom, PolicyLR, op, inputLayout, outputLayout, ro>;
         const int packets = Packets::smemBytes(world);
         return packets > chunked ? packets : chunked;
       }
@@ -203,9 +203,9 @@ namespace purlin {
           }
           __syncthreads();
           maxBytes = *maxSplit;
-          __syncthreads(); // Every warp must read the split before the workspace is reused.
-          if (maxBytes < TPolicy::LATENCY_THRESHOLD && maxBytes <= ctx.packetStride / 2) {
-            using Packets = SNAC<PurlinAtom, CollectiveConfigLR, op, inputLayout, outputLayout, ro>;
+          __syncthreads();
+          if (maxBytes * ctx.world <= TPolicy::LATENCY_THRESHOLD && maxBytes <= ctx.packetStride / 2) {
+            using Packets = SNAC<PurlinAtom, PolicyLR, op, inputLayout, outputLayout, ro>;
             Packets::template run<Element, true>(args, ctx);
             return;
           }
@@ -333,7 +333,8 @@ namespace purlin {
             StridedCopyArgs src{.address = srcBase + start, .stride = args.bytes, .n = ctx.world};
             StridedCopyArgs dst{.address = dstBase + start, .stride = w.stride, .n = ctx.world};
             PurlinAtom::copy(dst, src, bytes, args.workspace);
-          } else {
+          }
+          else {
             PurlinAtom::copy(dstBase + start, srcBase + start, bytes, args.workspace);
           }
         }
@@ -477,10 +478,10 @@ namespace purlin {
     ReduceOp ro,
     Seam seam
   >
-  struct SNAC<PurlinAtom, CollectiveConfigLR, op, inputLayout, outputLayout, ro, seam> : SNACInterface {
+  struct SNAC<PurlinAtom, PolicyLR, op, inputLayout, outputLayout, ro, seam> : SNACInterface {
     using Config = typename PurlinAtom::BaseConfig;
     using AtomType = PurlinAtom;
-    using CollType = CollectiveConfigLR;
+    using CollType = PolicyLR;
     static constexpr ConsumeOp OP = op;
     static constexpr DataLayout INPUT = inputLayout;
     static constexpr DataLayout OUTPUT = outputLayout;

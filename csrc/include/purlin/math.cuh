@@ -4,11 +4,12 @@
 
 #ifndef PURLIN_MATH_CUH
 #define PURLIN_MATH_CUH
-#include "constants.cuh"
-#include "static_for.cuh"
 #include <cuda/functional>
 #include <cuda/std/limits>
 #include <cuda/utility>
+
+#include "constants.cuh"
+#include "static_for.cuh"
 namespace purlin {
   enum class ReduceOp {
     add,

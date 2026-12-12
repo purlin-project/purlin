@@ -12,7 +12,6 @@
 #include "fascia.cuh"
 #include "math.cuh"
 #include "pipeline.cuh"
-#include "cuda/__iterator/transform_iterator.h"
 
 namespace purlin {
   template<int arch, ReduceOp ro>

@@ -9,11 +9,13 @@
 #include <cuda/ptx>
 #include <cuda/utility>
 
-#include "configuration.cuh"
 #include "math.cuh"
-#include "packet.cuh"
 
 namespace purlin {
+  enum class Regime {
+    latency,
+    throughput
+  };
   enum class ReductionMode {
     nonDeterministic = 0,
     deterministic = 1
@@ -45,9 +47,13 @@ namespace purlin {
     unicast
   };
   static constexpr size_t LAT_THRESHOLD_DEFAULT = 0;
-  template<int putBlocks, size_t chunkSize,
-    size_t latencyThreshold = LAT_THRESHOLD_DEFAULT, StagingMode stagingMode = StagingMode::resident>
-  struct CollectiveConfig {
+  template<
+    int putBlocks,
+    size_t chunkSize,
+    size_t latencyThreshold,
+    StagingMode stagingMode
+  >
+  struct TransformationPolicy {
     static_assert(putBlocks > 0 && chunkSize > 0);
     static constexpr int STAGE_BLOCKS = putBlocks;
     static constexpr size_t CHUNK_SIZE = chunkSize;
@@ -55,12 +61,11 @@ namespace purlin {
     static constexpr StagingMode STAGING_MODE = stagingMode;
     static constexpr Regime REGIME = Regime::throughput;
   };
-  // This sentinel configuration selects the fused latency protocol.
-  using CollectiveConfigLR = void;
+  using PolicyLR = void;
   template<typename TPolicy>
   inline constexpr Regime regimeOf = TPolicy::REGIME;
   template<>
-  inline constexpr Regime regimeOf<CollectiveConfigLR> = Regime::latency;
+  inline constexpr Regime regimeOf<PolicyLR> = Regime::latency;
 
   // These layouts describe how a buffer is divided among ranks. A collective
   // transforms one layout into another:
