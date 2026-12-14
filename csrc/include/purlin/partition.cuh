@@ -4,9 +4,8 @@
 
 #ifndef PURLIN_PARTITION_CUH
 #define PURLIN_PARTITION_CUH
-#include "static_for.cuh"
-#include "math.cuh"
 #include "constants.cuh"
+#include "static_for.cuh"
 namespace purlin {
   __host__ __device__ __forceinline__
   constexpr size_t alignUp(const size_t offset, const size_t alignment) {

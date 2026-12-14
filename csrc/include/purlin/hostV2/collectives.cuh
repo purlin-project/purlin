@@ -6,8 +6,8 @@
 #define PURLIN_COLLECTIVES_CUH
 #include "codesign.cuh"
 #include "util.cuh"
+#include <purlin/constants.cuh>
 namespace purlin {
-  static constexpr auto SMEM_ALIGNMENT = 128;
   static constexpr auto MAX_LR_CTAS = 32UL;
   struct Args {
     const cuda::std::byte* const src;
@@ -37,7 +37,7 @@ namespace purlin {
   __host__ __forceinline__
   void callKernel(const Args kArgs, const Context& ctx, cudaStream_t stream) {
     const int blocks = kArgs.blocks;
-    constexpr auto smem = Coll::smemBytes(ctx.world);
+    const auto smem = Coll::smemBytes(ctx.world);
     ensureOptIn<SNACKernel<Coll>>(smem);
     SNACKernel<Coll><<<blocks, Coll::AtomType::THREADS, smem, stream>>>(kArgs, ctx);
   }

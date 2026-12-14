@@ -88,12 +88,18 @@ namespace purlin {
       }
     }
   }
-  struct ActiveSet {
+  template<typename T>
+  __host__ __device__ constexpr int smemTableStride(int world) {
+    static_assert(SMEM_ALIGNMENT % sizeof(T) == 0);
+    return cuda::round_up(world, static_cast<int>(SMEM_ALIGNMENT / sizeof(T)));
+  }
+
+  struct __align__(SMEM_ALIGNMENT) ActiveSet {
     size_t nextRefreshRound;
     int count, uniformBytes, logicalStages;
     __device__ __forceinline__ int* peers() { return reinterpret_cast<int*>(this + 1); }
-    __device__ __forceinline__ int* starts(int world) { return peers() + world; }
-    __device__ __forceinline__ int* vectors(int world) { return starts(world) + world; }
+    __device__ __forceinline__ int* starts(int world) { return peers() + smemTableStride<int>(world); }
+    __device__ __forceinline__ int* vectors(int world) { return starts(world) + smemTableStride<int>(world); }
   };
   template<typename Pointer>
   struct ShardArgs : CopyArgs {
@@ -156,7 +162,7 @@ namespace purlin {
     static constexpr bool variableCopy = variable && op == ConsumeOp::copy;
     static constexpr int stageTableOffset = cuda::round_up(PurlinAtom::COPY_PIPELINE_SMEM_BYTES, SMEM_ALIGNMENT);
     static constexpr int consumeTableOffset = cuda::round_up(op == ConsumeOp::copy ? PurlinAtom::COPY_PIPELINE_SMEM_BYTES :
-      PurlinAtom::RED_PIPELINE_SMEM_BYTES, alignof(Byte*));
+      PurlinAtom::RED_PIPELINE_SMEM_BYTES, SMEM_ALIGNMENT);
     static constexpr int alignment = Config::GMEM_ACCESS_ALIGNMENT_BYTES;
     static_assert(TPolicy::CHUNK_SIZE % alignment == 0);
     static constexpr int stageVectors = Config::THREADS * Config::ELEMS_PER_THREAD;
@@ -167,9 +173,11 @@ namespace purlin {
     };
 
     static constexpr int smemBytes(int world) {
-      const int activeBytes = sizeof(ActiveSet) + world * (sizeof(size_t) + 3 * sizeof(int));
+      const int activeBytes = smemTableStride<size_t>(world) * sizeof(size_t) + sizeof(ActiveSet)
+        + (2 * smemTableStride<int>(world) + world) * sizeof(int);
       const int stage = seam == Seam::tail ? 0 : stageTableOffset + (variableShards ? activeBytes : 0);
-      const int consume = consumeTableOffset + (op == ConsumeOp::copy || !multimem ? world * sizeof(Byte*) : 0)
+      const int sourceEntries = variableCopy ? smemTableStride<Byte*>(world) : world;
+      const int consume = consumeTableOffset + (op == ConsumeOp::copy || !multimem ? sourceEntries * sizeof(Byte*) : 0)
         + (variableCopy ? activeBytes : 0);
       const int chunked = stage > consume ? stage : consume;
       if constexpr (transposedV && TPolicy::LATENCY_THRESHOLD > 0) {
@@ -258,7 +266,6 @@ namespace purlin {
             minRemaining = remaining < minRemaining ? remaining : minRemaining;
             hi = bytes > hi ? bytes : hi;
             if (vectors) {
-              // Order by tile, then compact shard. The final batch width is known after the scan.
               const int key = (vectors - 1) / stageVectors * MAX_RANKS_PER_DOMAIN + i;
               last = key > last ? key : last;
             }
@@ -269,7 +276,6 @@ namespace purlin {
         hi = WarpReduce<PurlinAtom::NARCH, ReduceOp::max>{}(hi);
         last = WarpReduce<PurlinAtom::NARCH, ReduceOp::max>{}(last);
         if (!lane) {
-          // Refresh when the shortest active peer reaches its partial chunk or drops out.
           const size_t fullRounds = minRemaining / chunk;
           active.nextRefreshRound = count == 0 ? never : round + (fullRounds ? fullRounds : 1);
           const int lo = static_cast<int>(minRemaining < chunk ? minRemaining : chunk);
@@ -287,7 +293,7 @@ namespace purlin {
       const size_t extent = variableShards ? ctx.vState.maxBytes : vExtent<inputLayout, outputLayout>(args, ctx);
       const size_t* sizes = transposedV ? args.inSizes : args.sizes;
       auto* offsets = variableShards ? reinterpret_cast<size_t*>(args.workspace + stageTableOffset) : nullptr;
-      auto* active = variableShards ? reinterpret_cast<ActiveSet*>(offsets + ctx.world) : nullptr;
+      auto* active = variableShards ? reinterpret_cast<ActiveSet*>(offsets + smemTableStride<size_t>(ctx.world)) : nullptr;
       if constexpr (variableShards) prefixSum(sizes, offsets, ctx.world);
       auto* staging = ctx.staging[ctx.rank] + epoch.trStagingPrefix;
       size_t nextRefreshRound = 0;
@@ -359,8 +365,8 @@ namespace purlin {
       const size_t region = !scattered ? 0 : variable && !cyclic ? ctx.vState.offset : ctx.rank * w.stride;
       auto* ready = (seam == Seam::tail ? ctx.gatherSignals : ctx.signals)[ctx.rank];
       auto** sources = reinterpret_cast<Byte**>(args.workspace + consumeTableOffset);
-      auto* offsets = variableCopy ? reinterpret_cast<size_t*>(sources + ctx.world) : nullptr;
-      auto* active = variableCopy ? reinterpret_cast<ActiveSet*>(offsets + ctx.world) : nullptr;
+      auto* offsets = variableCopy ? reinterpret_cast<size_t*>(sources + smemTableStride<Byte*>(ctx.world)) : nullptr;
+      auto* active = variableCopy ? reinterpret_cast<ActiveSet*>(offsets + smemTableStride<size_t>(ctx.world)) : nullptr;
       if constexpr (variableCopy) {
         prefixSum(args.sizes, offsets, ctx.world);
       }
@@ -447,7 +453,7 @@ namespace purlin {
     cuda::std::byte* dst;
     const uint64_t flag;
     const size_t bufferStride;
-    const size_t stagingOffset; // This sender's slot in the current epoch bank.
+    const size_t stagingOffset;
     size_t bytes;
     const size_t maxBytes;
     const size_t* inSizes = nullptr;
@@ -469,7 +475,6 @@ namespace purlin {
     }
   };
 
-  // Latency mode stages data and notifies its peer in one 16-byte packet store.
   template<
     typename PurlinAtom,
     ConsumeOp op,
@@ -493,7 +498,9 @@ namespace purlin {
       "this SNAC's consume has no hooks for the requested seam");
 
     static constexpr int smemBytes(int world) {
-      return isVariable(inputLayout) ? world * sizeof(size_t) * (outputLayout == DataLayout::transposedV ? 4 : 2) : 0;
+      if constexpr (!isVariable(inputLayout)) return 0;
+      constexpr int precedingTables = outputLayout == DataLayout::transposedV ? 3 : 1;
+      return (precedingTables * smemTableStride<size_t>(world) + world) * sizeof(size_t);
     }
 
     template<typename Element = void, bool exchanged = false, typename BT = int>
@@ -716,9 +723,10 @@ namespace purlin {
         };
         if constexpr (isVariable(inputLayout)) {
           auto* offsets = reinterpret_cast<size_t*>(args.workspace);
-          auto* sizes = offsets + ctx.world;
-          auto* inSizes = transposedV ? sizes + ctx.world : nullptr;
-          auto* inOffsets = transposedV ? inSizes + ctx.world : nullptr;
+          const int stride = smemTableStride<size_t>(ctx.world);
+          auto* sizes = offsets + stride;
+          auto* inSizes = transposedV ? sizes + stride : nullptr;
+          auto* inOffsets = transposedV ? inSizes + stride : nullptr;
           packets.sizes = sizes;
           packets.offsets = offsets;
           if constexpr (transposedV) {
