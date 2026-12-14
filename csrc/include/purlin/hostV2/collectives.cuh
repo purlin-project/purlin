@@ -19,6 +19,7 @@ namespace purlin {
   template<
     typename Transformation
   >
+  __launch_bounds__(Transformation::AtomType::THREADS, 1)
   __global__
   void SNACKernel(const __grid_constant__ Args kArgs, const __grid_constant__ Context ctx) {
     extern __shared__ __align__(SMEM_ALIGNMENT) cuda::std::byte scratch[];
@@ -54,15 +55,15 @@ namespace purlin {
     if (bytes * ctx.world <= HardwareInfo<nArch>::BDP) {
       // latency regime
       using CodesignPolicy = Policy<nArch, Regime::latency>;
-      using AtomLR = Atom<nArch, Configuration<
+      using AtomLR = Atom<700, Configuration<
         CodesignPolicy::THREADS,
         CodesignPolicy::ALIGNMENT,
         UNUSED, UNUSED,
-        CodesignPolicy::UNROLL_FACTOR, CodesignPolicy::WORLD_UNROLL>
+        CodesignPolicy::UNROLL_FACTOR, CodesignPolicy::WORLD_UNROLL, CodesignPolicy::ALIGNMENT>
       >;
       using Coll = SNAC<AtomLR, PolicyLR, copy, packed, scattered>;
-      constexpr auto elemsPerBlock = CodesignPolicy::THREADS * CodesignPolicy::ALIGNMENT * CodesignPolicy::UNROLL_FACTOR;
-      const auto blocks = static_cast<int>(std::min(cuda::ceil_div(bytes, elemsPerBlock), MAX_LR_CTAS));
+      constexpr auto tileBytes = CodesignPolicy::THREADS * sizeof(LRP::RT);
+      const auto blocks = static_cast<int>(std::min(cuda::ceil_div(bytes, tileBytes) * ctx.world, MAX_LR_CTAS));
       const Args kArgs{
         .src = src,
         .dst = dst,
@@ -81,7 +82,9 @@ namespace purlin {
       CodesignPolicy::ATOM_ELEMS_PER_THREAD,
       UNUSED>
     >;
-    if (bytes > ctx.stagingTRSize)[[unlikely]] {
+    // Resident staging needs one completion counter per chunk.
+    constexpr size_t maxResidentBytes = MAX_CHUNKS * CodesignPolicy::CHUNK_SIZE;
+    if (bytes > ctx.stagingTRSize || bytes > maxResidentBytes) [[unlikely]] {
       // cyclic
       using TPolicy = TransformationPolicy<
         CodesignPolicy::STAGING_CTAS,
@@ -105,7 +108,7 @@ namespace purlin {
       CodesignPolicy::STAGING_CTAS,
       CodesignPolicy::CHUNK_SIZE,
       CodesignPolicy::BDP,
-      StagingMode::cyclic
+      StagingMode::resident
     >;
     using Coll = SNAC<AtomTR, TPolicy, copy, packed, scattered>;
     constexpr auto blocks = CodesignPolicy::STAGING_CTAS + CodesignPolicy::CONSUMER_CTAS;

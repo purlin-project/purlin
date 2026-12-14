@@ -154,9 +154,7 @@ namespace purlin {
     static constexpr bool variable = isVariable(inputLayout);
     static constexpr bool scattered = baseLayout(inputLayout) == DataLayout::scattered;
     static constexpr bool transposedV = outputLayout == DataLayout::transposedV;
-    // A resident bank has one completion counter per MIN_CHUNK_SIZE bytes.
-    static constexpr bool cyclic = TPolicy::STAGING_MODE == StagingMode::cyclic || transposedV ||
-      TPolicy::CHUNK_SIZE < MIN_CHUNK_SIZE;
+    static constexpr bool cyclic = TPolicy::STAGING_MODE == StagingMode::cyclic;
     static constexpr bool multimem = Config::MEMTYPE == MemType::multimem;
     static constexpr bool variableShards = variable && scattered;
     static constexpr bool variableCopy = variable && op == ConsumeOp::copy;
@@ -165,6 +163,7 @@ namespace purlin {
       PurlinAtom::RED_PIPELINE_SMEM_BYTES, SMEM_ALIGNMENT);
     static constexpr int alignment = Config::GMEM_ACCESS_ALIGNMENT_BYTES;
     static_assert(TPolicy::CHUNK_SIZE % alignment == 0);
+    static_assert(TPolicy::CHUNK_SIZE <= cuda::std::numeric_limits<int>::max());
     static constexpr int stageVectors = Config::THREADS * Config::ELEMS_PER_THREAD;
 
     struct Window {
@@ -333,8 +332,8 @@ namespace purlin {
         }
         else {
           const size_t remaining = extent - offset;
-          const auto [bytes, start] = partition<alignment>(
-            remaining < TPolicy::CHUNK_SIZE ? remaining : TPolicy::CHUNK_SIZE, args.blocks, args.bIdx);
+          const int chunkBytes = static_cast<int>(remaining < TPolicy::CHUNK_SIZE ? remaining : TPolicy::CHUNK_SIZE);
+          const auto [bytes, start] = partition<alignment>(chunkBytes, args.blocks, args.bIdx);
           if constexpr (scattered) {
             StridedCopyArgs src{.address = srcBase + start, .stride = args.bytes, .n = ctx.world};
             StridedCopyArgs dst{.address = dstBase + start, .stride = w.stride, .n = ctx.world};
@@ -378,7 +377,8 @@ namespace purlin {
       }
       size_t nextRefreshRound = 0;
       for (size_t round = 0, offset = 0; offset < extent; ++round, offset += TPolicy::CHUNK_SIZE) {
-        const size_t bytes = extent - offset < TPolicy::CHUNK_SIZE ? extent - offset : TPolicy::CHUNK_SIZE;
+        const size_t remaining = extent - offset;
+        const int bytes = static_cast<int>(remaining < TPolicy::CHUNK_SIZE ? remaining : TPolicy::CHUNK_SIZE);
         const size_t slot = cyclic ? round % w.slots : round;
         const size_t base = epoch.trStagingPrefix + region + slot * TPolicy::CHUNK_SIZE;
         const uint64_t flag = epoch.nextEpoch + round;
@@ -415,7 +415,7 @@ namespace purlin {
               .peers = active->peers(), .starts = src.starts, .n = src.n};
             PurlinAtom::copy(dst, JaggedCopyArgs{src, active->vectors(ctx.world), active->logicalStages}, 0, args.workspace);
           } else {
-            const auto [slice, start] = partition<alignment>(static_cast<size_t>(active->uniformBytes), args.blocks, args.bIdx);
+            const auto [slice, start] = partition<alignment>(active->uniformBytes, args.blocks, args.bIdx);
             const MultiCopyArgs src{.addresses = sources, .n = cuda::fast_mod_div<int>{peers}, .byteOffset = base + start};
             const ShardArgs<Byte*> dst{.base = args.dst + offset + start, .offsets = offsets,
               .peers = active->peers(), .n = src.n};
@@ -424,8 +424,8 @@ namespace purlin {
         }
         else {
           const auto [slice, start] = partition<alignment>(bytes, args.blocks, args.bIdx);
-          const MultiCopyArgs src{.addresses = sources, .n = ctx.world, .byteOffset = base + start};
-          const StridedCopyArgs dst{.address = args.dst + offset + start, .stride = args.bytes, .n = ctx.world};
+          const MultiCopyArgs<decltype(ctx.world)> src{.addresses = sources, .n = ctx.world, .byteOffset = base + start};
+          const StridedCopyArgs<Byte*, decltype(ctx.world)> dst{.address = args.dst + offset + start, .stride = args.bytes, .n = ctx.world};
           PurlinAtom::copy(dst, src, slice, args.workspace);
         }
 
@@ -536,7 +536,7 @@ namespace purlin {
       const size_t words = inputLayout == DataLayout::scatteredV && !transposedV ? args.maxBytes / wordBytes : src.shardWords;
       Detail::forPacketTiles(args, words, [&](size_t first, size_t bytes) {
         dst.operation.firstWord = first;
-        PacketAtom<>::copy(dst, src, bytes, nullptr);
+        PurlinAtom::copy(dst, src, bytes, nullptr);
       });
     }
 
@@ -560,13 +560,13 @@ namespace purlin {
           src.firstWord = first;
           const typename Detail::template PacketDestination<Copy> dst{.operation = {
             .src = src, .dst = reinterpret_cast<Word*>(args.dst) + outputWord, .peer = peer}};
-          PacketAtom<1>::copy(dst, src, bytes, nullptr);
+          PurlinAtom::copy(dst, src, bytes, nullptr);
         });
       } else {
         Detail::forPacketTiles(args, args.bytes / wordBytes, [&](size_t first, size_t bytes) {
           src.firstWord = first;
           auto* tileDst = reinterpret_cast<Element*>(args.dst + first * wordBytes);
-          PacketAtom<>::template reduce<ReduceResult::unicast, ro, PurlinAtom::NARCH>(
+          PurlinAtom::template reduce<ReduceResult::unicast, ro, PurlinAtom::NARCH>(
             tileDst, src, bytes, src.n, nullptr);
         });
       }
@@ -574,9 +574,6 @@ namespace purlin {
 
     using Word = LRP::RT;
     static constexpr int wordBytes = sizeof(Word);
-    template<int worldUnroll = Config::WORLD_UNROLL>
-    using PacketAtom = Atom<700, Configuration<Config::THREADS, wordBytes, UNUSED, UNUSED,
-      Config::UNROLL_FACTOR, worldUnroll, wordBytes>>;
 
   private:
     struct Detail {

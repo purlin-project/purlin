@@ -177,7 +177,9 @@ namespace purlin::tendon {
   template<typename Config, typename Value, typename Src, typename Dest, typename Counts = const int*>
   struct PredicatedCopyOp : CopyPipelineOp<Config, Value, Src, Dest> {
     using Values = typename PipelineWorkspace<Config, Value>::Values;
-    static constexpr size_t stageVectors = Config::THREADS * Config::ELEMS_PER_THREAD;
+    // Uniform tails fit in one pipeline. A padded jagged tile can extend past INT_MAX.
+    using Index = cuda::std::conditional_t<cuda::std::is_pointer_v<Counts>, uint32_t, int>;
+    static constexpr int stageVectors = Config::THREADS * Config::ELEMS_PER_THREAD;
     Counts vectors;
     int completedStage = -1;
 
@@ -187,7 +189,7 @@ namespace purlin::tendon {
     __device__ __forceinline__
     void prefetch(int row, int stage) const {
       auto* slot = this->workspace.data + row * stageVectors;
-      eachValid(stage, [&](int, int v, int shard, size_t index) {
+      eachValid(stage, [&](int, int v, int shard, Index index) {
         const auto* src = reinterpret_cast<const Value*>(this->source.advance(shard));
         cpAsync(slot + v, src + index);
       });
@@ -197,7 +199,7 @@ namespace purlin::tendon {
     Values read(int row) const {
       const auto* slot = this->workspace.data + row * stageVectors;
       Values values{};
-      eachValid(completedStage, [&](int i, int v, int, size_t) { values[i] = slot[v]; });
+      eachValid(completedStage, [&](int i, int v, int, Index) { values[i] = slot[v]; });
       return values;
     }
 
@@ -210,7 +212,7 @@ namespace purlin::tendon {
 
     __device__ __forceinline__
     void consume(int stage, const Values& values) const {
-      eachValid(stage, [&](int i, int, int shard, size_t index) {
+      eachValid(stage, [&](int i, int, int shard, Index index) {
         auto* dst = reinterpret_cast<Value*>(this->destination.advance(shard));
         dst[index] = values[i];
       });
@@ -221,13 +223,13 @@ namespace purlin::tendon {
     __device__ __forceinline__
     void eachValid(int stage, const F& access) const {
       const int shard = stage % this->source.n;
-      const size_t first = static_cast<size_t>(stage / this->source.n) * stageVectors;
-      size_t end;
+      const Index first = static_cast<Index>(stage / this->source.n) * stageVectors;
+      Index end;
       if constexpr (cuda::std::is_pointer_v<Counts>) end = vectors[shard];
       else end = vectors;
       purlin::static_for<Config::ELEMS_PER_THREAD>([&](auto i) {
         const int vectorInStage = threadIdx.x + i * Config::THREADS;
-        const size_t index = first + vectorInStage;
+        const Index index = first + vectorInStage;
         if (index < end) access(i, vectorInStage, shard, index);
       });
     }
@@ -436,10 +438,15 @@ struct purlin::Atom<800, Config_> {
       if (predicatedStages) {
         const auto tailSrc = srcArgs.withOffset(copiedBytes);
         const auto tailDst = dstArgs.withOffset(copiedBytes);
-        const int vectors = static_cast<int>((bytes - copiedBytes) / sizeof(VT));
-        using Op = tendon::PredicatedCopyOp<Config, VT, decltype(tailSrc), decltype(tailDst), int>;
-        Op operation{{tailSrc, tailDst, shared}, vectors};
-        Pipeline<Config>::run(predicatedStages < Config::PIPE_STAGES ? Config::PIPE_STAGES : predicatedStages, operation);
+        const size_t remaining = bytes - copiedBytes;
+        if constexpr (cuda::std::is_same_v<Source, PointerCopyArgs<const cuda::std::byte*>>) {
+          Atom<700, Config_>::copy(tailDst, tailSrc, remaining, workspace);
+        } else {
+          const int vectors = static_cast<int>(remaining / sizeof(VT));
+          using Op = tendon::PredicatedCopyOp<Config, VT, decltype(tailSrc), decltype(tailDst), int>;
+          Op operation{{tailSrc, tailDst, shared}, vectors};
+          Pipeline<Config>::run(predicatedStages < Config::PIPE_STAGES ? Config::PIPE_STAGES : predicatedStages, operation);
+        }
       }
     }
   }

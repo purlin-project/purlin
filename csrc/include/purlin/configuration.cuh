@@ -31,7 +31,7 @@ namespace purlin {
     static constexpr int ELEMS_PER_THREAD = stageExtent;
     static constexpr int UNROLL_FACTOR = unrollFactor == AUTO ? 2 : unrollFactor;
     static constexpr int ALIGNMENT_BYTES = AlignmentBytes == AUTO ? 16 : AlignmentBytes;
-    static constexpr int WORLD_UNROLL = worldUnroll == AUTO ? 2 : worldUnroll;
+    static constexpr int WORLD_UNROLL = worldUnroll == AUTO ? 8 : worldUnroll;
     static constexpr int GMEM_ACCESS_ALIGNMENT_BYTES = gmemAccessAlignment;
     static constexpr MemType MEMTYPE = memType;
     static constexpr int MM_DEPTH = mmDepth == AUTO ? PIPE_STAGES : mmDepth;

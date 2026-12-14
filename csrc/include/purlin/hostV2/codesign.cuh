@@ -36,7 +36,7 @@ namespace purlin {
     static constexpr int THREADS = 128;
     static constexpr int WORLD_UNROLL = 8;
     static constexpr int UNROLL_FACTOR = 2;
-    static constexpr int ALIGNMENT = 16;
+    static constexpr int ALIGNMENT = sizeof(LRP::RT);
 
   };
   template<int arch>
@@ -52,7 +52,7 @@ namespace purlin {
     static constexpr int CONSUMER_CTAS =
       cuda::std::min(MAX_CONSUMER_CTAS,
         BDP / (ATOM_STAGE_BYTES * ATOM_PIPE_STAGES));
-    static constexpr int STAGING_CTAS = 16;
+    static constexpr int STAGING_CTAS = 8;
     static constexpr size_t CHUNK_SIZE = ATOM_STAGE_BYTES * CONSUMER_CTAS;
   };
 }

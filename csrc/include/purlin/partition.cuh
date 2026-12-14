@@ -12,10 +12,13 @@ namespace purlin {
     return ((offset + alignment - 1) / alignment) * alignment;
   }
 
-  struct PartitionResult {
-    const size_t bytes;
-    const size_t startOffset;
+  template<typename Size>
+  struct PartitionSlice {
+    const Size bytes;
+    const Size startOffset;
   };
+  using PartitionResult = PartitionSlice<size_t>;
+
   template<typename T>
   __device__ __forceinline__
   void prefixSum(const T* __restrict__ inputs, T* __restrict__ offsets, int n) {
@@ -36,19 +39,21 @@ namespace purlin {
     }
   }
 
-  template<int AlignmentBytes, typename BT = int>
+  template<int AlignmentBytes, typename BT = int, typename Size = size_t>
   __device__ __forceinline__
-  constexpr auto partition(const size_t& bytes, const BT& blocks, const int& bIdx) {
+  constexpr auto partition(const Size& bytes, const BT& blocks, const int& bIdx) {
     static_assert(cuda::std::is_integral_v<BT> || cuda::std::is_same_v<cuda::fast_mod_div<long int>, BT>);
-    const long int scaledChunkSize = bytes / AlignmentBytes;
-    const auto ctaBaseChunk = static_cast<size_t>(scaledChunkSize / blocks);
+    // SNAC passes int chunk sizes. Whole transfers and wide divisors retain size_t offsets.
+    using Index = cuda::std::conditional_t<cuda::std::is_same_v<Size, int> && cuda::std::is_same_v<BT, int>,
+      int, size_t>;
+    const cuda::std::make_signed_t<Index> scaledChunkSize = bytes / AlignmentBytes;
+    const auto ctaBaseChunk = static_cast<Index>(scaledChunkSize / blocks);
     const auto ctaResidue = static_cast<int>(scaledChunkSize % blocks);
     const auto ctaChunk = ctaBaseChunk + (bIdx < ctaResidue);
     const auto offsetElems = ctaBaseChunk * bIdx + (bIdx < ctaResidue ? bIdx : ctaResidue);
     const auto startOffset = offsetElems * AlignmentBytes;
-    const size_t bytesSliced = static_cast<size_t>(ctaChunk) * AlignmentBytes;
-    return PartitionResult{
-      .bytes = bytesSliced,
+    return PartitionSlice<Index>{
+      .bytes = ctaChunk * AlignmentBytes,
       .startOffset = startOffset
     };
   }
