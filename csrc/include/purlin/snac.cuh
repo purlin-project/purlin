@@ -1,6 +1,5 @@
 #ifndef PURLIN_SNAC_CUH
 #define PURLIN_SNAC_CUH
-#include <cassert>
 #include "base.cuh"
 #include "context.cuh"
 #include "epoch.cuh"
@@ -45,14 +44,16 @@ namespace purlin {
     const BT blocks;
     const int collBlocks; // Blocks covered by epoch bookkeeping; normally equal to blocks.
     const int bIdx = static_cast<int>(blockIdx.x);
-    const int headBlocks = 0; // Set by the launcher for a composed packet collective.
+    const int headBlocks = 0; // CTAs assigned to the head of a composed collective.
+    const int stageBlocks = 0; // Staging CTAs within a throughput group.
     const unsigned chunkSize = 0;
 
     __device__ __forceinline__
     SnacArgs<int> forGroup(int first, int count) const {
       return {.dst = dst, .src = src, .bytes = bytes, .workspace = workspace,
               .sizes = sizes, .inSizes = inSizes, .blocks = count,
-              .collBlocks = collBlocks, .bIdx = bIdx - first, .chunkSize = chunkSize};
+              .collBlocks = collBlocks, .bIdx = bIdx - first,
+              .stageBlocks = stageBlocks, .chunkSize = chunkSize};
     }
   };
 
@@ -167,7 +168,12 @@ namespace purlin {
     static_assert(TPolicy::CHUNK_SIZE % alignment == 0);
     static_assert(TPolicy::CHUNK_SIZE <= cuda::std::numeric_limits<int>::max());
     static constexpr int stageVectors = Config::THREADS * Config::ELEMS_PER_THREAD;
-
+    // Partition by a full CTA stage, even when the atom exposes a per-warp stage size.
+    static constexpr int stageBytes = PurlinAtom::STAGE_BYTES ? stageVectors * Config::ALIGNMENT_BYTES : 0;
+    __device__ __forceinline__
+    static auto partitionChunk(int bytes, const SnacArgs<int>& args) {
+      return partitionStages<stageBytes, alignment>(bytes, args.blocks, args.bIdx);
+    }
     struct Window {
       size_t stride;
       unsigned chunkSize;
@@ -233,7 +239,7 @@ namespace purlin {
         window.stride = static_cast<size_t>(window.slots) * window.chunkSize;
       }
 
-      constexpr int puts = seam == Seam::tail ? 0 : TPolicy::STAGE_BLOCKS;
+      const int puts = seam == Seam::tail ? 0 : args.stageBlocks;
       if (args.bIdx < puts) {
         stage(args.forGroup(0, puts), ctx, epoch, window);
       } else {
@@ -262,7 +268,7 @@ namespace purlin {
             const int i = count + __popc(mask & ((1u << lane) - 1));
             const size_t remaining = size - offset;
             const int bytes = static_cast<int>(remaining < chunk ? remaining : chunk);
-            const auto [slice, start] = partition<alignment>(bytes, args.blocks, args.bIdx);
+            const auto [slice, start] = partitionChunk(bytes, args);
             const int vectors = slice / Config::ALIGNMENT_BYTES;
             active.peers()[i] = peer;
             active.starts(ctx.world)[i] = start;
@@ -339,7 +345,7 @@ namespace purlin {
         else {
           const size_t remaining = extent - offset;
           const int chunkBytes = static_cast<int>(remaining < w.chunkSize ? remaining : w.chunkSize);
-          const auto [bytes, start] = partition<alignment>(chunkBytes, args.blocks, args.bIdx);
+          const auto [bytes, start] = partitionChunk(chunkBytes, args);
           if constexpr (scattered) {
             const StridedCopyArgs<const Byte*, decltype(ctx.world)> src{.address = srcBase + start, .stride = args.bytes, .n = ctx.world};
             const StridedCopyArgs<Byte*, decltype(ctx.world)> dst{.address = dstBase + start, .stride = w.stride, .n = ctx.world};
@@ -399,7 +405,7 @@ namespace purlin {
         }
         __syncthreads();
         if constexpr (op == ConsumeOp::reduce) {
-          const auto [slice, start] = partition<alignment>(bytes, args.blocks, args.bIdx);
+          const auto [slice, start] = partitionChunk(bytes, args);
           auto* result = args.dst + offset;
           if constexpr (seam == Seam::head) {
             result = (multimem ? ctx.mcStagingTR : ctx.staging[ctx.rank]) + base;
@@ -421,7 +427,7 @@ namespace purlin {
               .peers = active->peers(), .starts = src.starts, .n = src.n};
             PurlinAtom::copy(dst, JaggedCopyArgs{src, active->vectors(ctx.world), active->logicalStages}, 0, args.workspace);
           } else {
-            const auto [slice, start] = partition<alignment>(active->uniformBytes, args.blocks, args.bIdx);
+            const auto [slice, start] = partitionChunk(active->uniformBytes, args);
             const MultiCopyArgs src{.addresses = sources, .n = cuda::fast_mod_div<int>{peers}, .byteOffset = base + start};
             const ShardArgs<Byte*> dst{.base = args.dst + offset + start, .offsets = offsets,
               .peers = active->peers(), .n = src.n};
@@ -429,13 +435,14 @@ namespace purlin {
           }
         }
         else {
-          const auto [slice, start] = partition<alignment>(bytes, args.blocks, args.bIdx);
+          const auto [slice, start] = partitionChunk(bytes, args);
           const MultiCopyArgs<decltype(ctx.world)> src{.addresses = sources, .n = ctx.world, .byteOffset = base + start};
           const StridedCopyArgs<Byte*, decltype(ctx.world)> dst{.address = args.dst + offset + start, .stride = args.bytes, .n = ctx.world};
           PurlinAtom::copy(dst, src, slice, args.workspace);
         }
 
-        if constexpr (cyclic || seam == Seam::head) {
+        // The head publishes every result. Other consumers only release slots that will be reused.
+        if (seam == Seam::head || (cyclic && remaining > w.stride)) {
           __syncthreads();
           auto* counter = op == ConsumeOp::reduce ? ctx.redCounter : ctx.consumedCounter;
           if (threadIdx.x < WARP_SIZE && lastArrival(counter + slot, args.blocks)) {

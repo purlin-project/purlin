@@ -5,9 +5,29 @@
 
 #include <cuda/ptx>
 #include <cuda/std/array>
+#include <purlin/partition.cuh>
 #include <purlin/pipeline.cuh>
 
 namespace {
+constexpr bool checkStagePartitions() {
+  constexpr int stage = 8192, blocks = 12, alignment = 16;
+  for (int bytes : {0, 16, 4096, blocks * stage - alignment, blocks * stage,
+                    128 * stage, 128 * stage + alignment}) {
+    int end = 0;
+    for (int i = 0; i < blocks; ++i) {
+      const auto [slice, start] = purlin::partitionStages<stage, alignment>(bytes, blocks, i);
+      if (start != end || slice % alignment) return false;
+      if (bytes >= blocks * stage) {
+        if (slice < stage || (i != blocks - 1 && slice % stage)) return false;
+      } else if (slice != purlin::partition<alignment>(bytes, blocks, i).bytes) return false;
+      end += slice;
+    }
+    if (end != bytes) return false;
+  }
+  return true;
+}
+static_assert(checkStagePartitions());
+
 template<int stages, int threads = 64>
 struct Config {
   static constexpr int THREADS = threads;

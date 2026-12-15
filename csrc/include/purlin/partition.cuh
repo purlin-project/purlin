@@ -4,6 +4,7 @@
 
 #ifndef PURLIN_PARTITION_CUH
 #define PURLIN_PARTITION_CUH
+#include <cuda/cmath>
 #include "constants.cuh"
 #include "static_for.cuh"
 namespace purlin {
@@ -40,7 +41,7 @@ namespace purlin {
   }
 
   template<int AlignmentBytes, typename BT = int, typename Size = size_t>
-  __device__ __forceinline__
+  __host__ __device__ __forceinline__
   constexpr auto partition(const Size& bytes, const BT& blocks, const int& bIdx) {
     static_assert(cuda::std::is_integral_v<BT> || cuda::std::is_same_v<cuda::fast_mod_div<long int>, BT>);
     // SNAC passes int chunk sizes. Whole transfers and wide divisors retain size_t offsets.
@@ -57,6 +58,23 @@ namespace purlin {
       .startOffset = startOffset
     };
   }
+
+  // Split full stages evenly, leaving at most one CTA with a partial stage.
+  // For short chunks, split by vector so that more CTAs can participate.
+  template<int StageBytes, int AlignmentBytes>
+  __host__ __device__ __forceinline__
+  constexpr PartitionSlice<int> partitionStages(int bytes, int blocks, int bIdx) {
+    static_assert(StageBytes % AlignmentBytes == 0);
+    if constexpr (StageBytes > 0) {
+      if (bytes >= StageBytes * blocks) {
+        const auto [slice, start] = partition<StageBytes>(bytes, blocks, bIdx);
+        const int tail = bIdx == blocks - 1 ? bytes % StageBytes : 0;
+        return {slice + tail, start};
+      }
+    }
+    return partition<AlignmentBytes>(bytes, blocks, bIdx);
+  }
+
   template<size_t bytes, int blocks, int AlignmentBytes>
   __device__ __forceinline__
   constexpr auto partition(const int& bIdx) {

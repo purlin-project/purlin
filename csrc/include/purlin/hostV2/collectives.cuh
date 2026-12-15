@@ -6,6 +6,7 @@
 #define PURLIN_COLLECTIVES_CUH
 #include <algorithm>
 #include <cassert>
+
 #include "codesign.cuh"
 #include "util.cuh"
 #include <purlin/constants.cuh>
@@ -17,6 +18,7 @@ namespace purlin {
     const size_t bytes = 0;
     const cuda::fast_mod_div<int> blocks;
     const int headBlocks = 0;
+    const int stageBlocks = 0;
     const unsigned chunkSize = 0;
   };
   template<
@@ -34,6 +36,8 @@ namespace purlin {
       .workspace = scratch,
       .blocks = kArgs.blocks,
       .collBlocks = static_cast<int>(kArgs.blocks),
+      .headBlocks = kArgs.headBlocks,
+      .stageBlocks = kArgs.stageBlocks,
       .chunkSize = kArgs.chunkSize,
     };
     Transformation::template run<Element>(args, ctx);
@@ -74,8 +78,9 @@ namespace purlin {
           LR::UNROLL_FACTOR, LR::WORLD_UNROLL, LR::ALIGNMENT>>;
         using Coll = SNAC<AtomLR, PolicyLR, op, input, output, ro>;
         constexpr auto tileBytes = LR::THREADS * sizeof(LRP::RT);
-        const auto tiles = output == scattered ? cuda::ceil_div(bytes, tileBytes) * ctx.world
-        : cuda::ceil_div(totalBytes, tileBytes);
+        const auto tiles = (output == scattered || output == transposed)
+          ? cuda::ceil_div(bytes, tileBytes) * ctx.world
+          : cuda::ceil_div(totalBytes, tileBytes);
         const int blocks = static_cast<int>(std::min(tiles, MAX_LR_CTAS));
         callKernel<Coll, Element>({.src = src, .dst = dst, .bytes = bytes,
           .blocks = cuda::fast_mod_div{blocks}}, ctx, stream);
@@ -92,10 +97,14 @@ namespace purlin {
       assert(minChunk % TR::ALIGNMENT == 0 && maxChunk % TR::ALIGNMENT == 0);
       const size_t capacity = input == scattered ? ctx.stagingTRSize / ctx.world_l : ctx.stagingTRSize;
       const auto launch = [&]<StagingMode staging>(size_t chunk) {
-        using TPolicy = TransformationPolicy<TR::STAGING_CTAS, DYNAMIC_CHUNK_SIZE, TR::BDP, staging>;
+        using TPolicy = TransformationPolicy<DYNAMIC_CHUNK_SIZE, TR::BDP, staging>;
         using Coll = SNAC<AtomTR, TPolicy, op, input, output, ro>;
+        // Balance long scattered transfers once staging can run ahead of consumption.
+        const int stageBlocks = input == scattered && cuda::ceil_div(bytes, chunk) >= 8
+          ? blocks / 2 : TR::STAGING_CTAS;
         callKernel<Coll, Element>({.src = src, .dst = dst, .bytes = bytes,
-          .blocks = cuda::fast_mod_div{blocks}, .chunkSize = static_cast<unsigned>(chunk)}, ctx, stream);
+          .blocks = cuda::fast_mod_div{blocks}, .stageBlocks = stageBlocks,
+          .chunkSize = static_cast<unsigned>(chunk)}, ctx, stream);
       };
       // Target four resident rounds or eight reusable slots per staging region.
       const size_t target = cuda::round_up(cuda::ceil_div(bytes, 4), alignment);
