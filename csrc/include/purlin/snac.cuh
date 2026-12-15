@@ -836,6 +836,7 @@ namespace purlin {
     using Head = typename WithSeam<A, Seam::head>::type;
     using Tail = typename WithSeam<B, Seam::tail>::type;
     using PurlinAtom = typename Head::AtomType;
+    using AtomType = PurlinAtom;
     using TPolicy = typename Head::CollType;
     static_assert(cuda::std::is_same_v<PurlinAtom, typename Tail::AtomType>, "a composition runs on one Atom");
     static_assert(cuda::std::is_same_v<TPolicy, typename Tail::CollType>,

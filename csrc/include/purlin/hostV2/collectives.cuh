@@ -6,6 +6,7 @@
 #define PURLIN_COLLECTIVES_CUH
 #include <algorithm>
 #include <cassert>
+#include <stdexcept>
 
 #include "codesign.cuh"
 #include "util.cuh"
@@ -99,7 +100,6 @@ namespace purlin {
       const auto launch = [&]<StagingMode staging>(size_t chunk) {
         using TPolicy = TransformationPolicy<DYNAMIC_CHUNK_SIZE, TR::BDP, staging>;
         using Coll = SNAC<AtomTR, TPolicy, op, input, output, ro>;
-        // Balance long scattered transfers once staging can run ahead of consumption.
         const int stageBlocks = input == scattered && cuda::ceil_div(bytes, chunk) >= 8
           ? blocks / 2 : TR::STAGING_CTAS;
         callKernel<Coll, Element>({.src = src, .dst = dst, .bytes = bytes,
@@ -139,23 +139,20 @@ namespace purlin {
   template<
     int arch,
     typename Element,
-    ReduceOp ro,
-    ReductionMode mode = ReductionMode::nonDeterministic
+    ReduceOp ro
   >
   __host__ __forceinline__
   void reduceScatter(const cuda::std::byte* __restrict__ const& src, cuda::std::byte* __restrict__ const& dst,
     const size_t& bytes, const Context& ctx, cudaStream_t stream) {
     constexpr auto nArch = normalizeArch<arch>();
-    constexpr auto memType = (nArch <= 800 || mode == ReductionMode::deterministic) ? MemType::unicast : MemType::multimem;
     using TR = Policy<nArch, Regime::throughput>;
-    detail::launchUniform<nArch, reduce, scattered, packed, Element, ro, memType>(
+    detail::launchUniform<nArch, reduce, scattered, packed, Element, ro, MemType::unicast>(
       src, dst, bytes, ctx, stream, MIN_CHUNK_SIZE, TR::CHUNK_SIZE);
   }
   template<
     int arch,
     typename Element,
-    ReduceOp ro,
-    ReductionMode mode = ReductionMode::nonDeterministic
+    ReduceOp ro
   >
   __host__ __forceinline__
   void reduceScatterV(const cuda::std::byte* __restrict__ const& src, cuda::std::byte* __restrict__ const& dst,
@@ -173,7 +170,82 @@ namespace purlin {
   void allReduce(const cuda::std::byte* __restrict__ const& src,
     cuda::std::byte* __restrict__ const& dst,
     const size_t& bytes, const Context& ctx, cudaStream_t stream) {
+    if (bytes == 0 || ctx.world == 1) return;
+    constexpr auto nArch = normalizeArch<arch>();
+    const int world = ctx.world;
+    const size_t shardBytes = bytes / ctx.world_l;
+    if (bytes <= HardwareInfo<nArch>::BDP) {
+      using LR = Policy<nArch, Regime::latency>;
+      using AtomLR = Atom<700, Configuration<LR::THREADS, LR::ALIGNMENT, UNUSED, UNUSED,
+        LR::UNROLL_FACTOR, LR::WORLD_UNROLL, LR::ALIGNMENT>>;
+      constexpr auto tileBytes = LR::THREADS * sizeof(LRP::RT);
+      const size_t composedMinBytes = (world == 4 || (nArch == 1000 && world == 8))
+        ? 128UL * 1024 : 64UL * 1024;
+      if (world >= 4 && bytes >= composedMinBytes && bytes % (world * sizeof(LRP::RT)) == 0 &&
+          shardBytes <= ctx.packetStride / 4) {
+        using CollComposed = Compose<
+          SNAC<AtomLR, PolicyLR, reduce, scattered, packed, ro>,
+          SNAC<AtomLR, PolicyLR, copy, packed, scattered, ro>
+        >;
+        const auto tiles = cuda::ceil_div(shardBytes, tileBytes);
+        const int headBlocks = static_cast<int>(std::min(tiles, MAX_LR_CTAS / 2));
+        const int blocks = static_cast<int>(std::min(tiles * world, MAX_LR_CTAS));
+        callKernel<CollComposed, Element>({.src = src, .dst = dst, .bytes = bytes,
+          .blocks = cuda::fast_mod_div{blocks}, .headBlocks = headBlocks}, ctx, stream);
+        return;
+      }
+      if (bytes <= ctx.packetStride / 2 && bytes % sizeof(LRP::RT) == 0) {
+        using CollPacked = SNAC<AtomLR, PolicyLR, reduce, packed, packed, ro>;
+        const auto tiles = cuda::ceil_div(bytes, tileBytes);
+        const int blocks = static_cast<int>(std::min(tiles, MAX_LR_CTAS));
+        callKernel<CollPacked, Element>({.src = src, .dst = dst, .bytes = bytes,
+          .blocks = cuda::fast_mod_div{blocks}}, ctx, stream);
+        return;
+      }
+    }
 
+    using TR = Policy<nArch, Regime::throughput>;
+    if (bytes % (world * MAX_ACCESS_ALIGNMENT) != 0) {
+      throw std::invalid_argument("Composed AllReduce requires equal, aligned shards");
+    }
+    static_assert(TR::CONSUMER_CTAS % 2 == 0 && TR::STAGING_CTAS % 2 == 0);
+    constexpr int blocks = TR::STAGING_CTAS + TR::CONSUMER_CTAS;
+    const size_t capacity = ctx.stagingTRSize / ctx.world_l;
+    const auto launch = [&]<MemType memType>() {
+      using AtomTR = Atom<nArch, Configuration<TR::THREADS, TR::ALIGNMENT, TR::ATOM_PIPE_STAGES,
+        TR::ATOM_ELEMS_PER_THREAD, UNUSED, AUTO, MAX_ACCESS_ALIGNMENT, memType, TR::ATOM_PIPE_STAGES>>;
+      constexpr bool localGather = memType == MemType::multimem;
+      constexpr int stageBlocks = localGather ? TR::STAGING_CTAS / 2 : TR::STAGING_CTAS;
+      constexpr int reduceBlocks = localGather ? TR::CONSUMER_CTAS : TR::CONSUMER_CTAS / 2;
+      constexpr int headBlocks = stageBlocks + reduceBlocks;
+      const auto launchChunks = [&]<StagingMode staging>(size_t chunk) {
+        using TPolicy = TransformationPolicy<DYNAMIC_CHUNK_SIZE, TR::BDP, staging>;
+        using Coll = Compose<
+          SNAC<AtomTR, TPolicy, reduce, scattered, packed, ro>,
+          SNAC<AtomTR, TPolicy, copy, packed, scattered, ro>
+        >;
+        callKernel<Coll, Element>({.src = src, .dst = dst, .bytes = bytes,
+          .blocks = cuda::fast_mod_div{blocks}, .headBlocks = headBlocks, .stageBlocks = stageBlocks,
+          .chunkSize = static_cast<unsigned>(chunk)}, ctx, stream);
+      };
+      constexpr size_t alignment = TR::ATOM_STAGE_BYTES * std::max(stageBlocks, reduceBlocks);
+      const size_t target = cuda::round_up(cuda::ceil_div(shardBytes, 4), alignment);
+      const size_t chunk = std::clamp(target, MIN_CHUNK_SIZE, TR::CHUNK_SIZE);
+      if (shardBytes > capacity || shardBytes > MAX_CHUNKS * chunk) {
+        const size_t slot = std::max(cuda::round_down(capacity / 8, alignment), MIN_CHUNK_SIZE);
+        launchChunks.template operator()<StagingMode::cyclic>(
+          std::min(slot, cuda::round_down(capacity, MAX_ACCESS_ALIGNMENT)));
+      } else {
+        launchChunks.template operator()<StagingMode::resident>(chunk);
+      }
+    };
+    if constexpr (mode == ReductionMode::nonDeterministic && multimemReducible<nArch, Element, ro>()) {
+      if (ctx.mcStagingTR) {
+        launch.template operator()<MemType::multimem>();
+        return;
+      }
+    }
+    launch.template operator()<MemType::unicast>();
   }
 
   template<int arch>
