@@ -177,8 +177,8 @@ namespace purlin::tendon {
   template<typename Config, typename Value, typename Src, typename Dest, typename Counts = const int*>
   struct PredicatedCopyOp : CopyPipelineOp<Config, Value, Src, Dest> {
     using Values = typename PipelineWorkspace<Config, Value>::Values;
-    // Uniform tails fit in one pipeline. A padded jagged tile can extend past INT_MAX.
-    using Index = cuda::std::conditional_t<cuda::std::is_pointer_v<Counts>, uint32_t, int>;
+    // Unsigned offsets avoid sign extension and cover padded jagged tiles past INT_MAX.
+    using Index = uint32_t;
     static constexpr int stageVectors = Config::THREADS * Config::ELEMS_PER_THREAD;
     Counts vectors;
     int completedStage = -1;
@@ -283,7 +283,7 @@ namespace purlin::tendon {
     __device__ __forceinline__
     void prefetch(int row, int stage) const {
       if constexpr (predicated) {
-        const auto [tile, peer] = cuda::div(static_cast<unsigned>(stage), sourceCount);
+        const auto [tile, peer] = cuda::div(stage, sourceCount);
         if (static_cast<size_t>(tile) * STAGE_ELEMENTS + threadIdx.x >= validVectors) return;
         const auto* source = reinterpret_cast<const Value*>(sources[peer]);
         auto* slot = workspace.data + row * STAGE_ELEMENTS;
@@ -351,7 +351,7 @@ namespace purlin::tendon {
   private:
     __device__ __forceinline__
     const Value* stageSource(int stage) const {
-      const auto [tile, peer] = cuda::div(static_cast<unsigned>(stage), sourceCount);
+      const auto [tile, peer] = cuda::div(stage, sourceCount);
       const auto* source = reinterpret_cast<const Value*>(sources[peer]);
       return source + static_cast<size_t>(tile) * STAGE_ELEMENTS + threadIdx.x;
     }
@@ -417,36 +417,34 @@ struct purlin::Atom<800, Config_> {
         if constexpr (isJaggedCopy<Src>) return src;
         else return dst;
       }();
-      const int stages = jagged.logicalStages;
-      if (stages == 0) return;
       tendon::PredicatedCopyOp<Config, VT, Source, Destination> operation{{srcArgs, dstArgs, shared}, jagged.vectors};
-      Pipeline<Config>::run(stages < Config::PIPE_STAGES ? Config::PIPE_STAGES : stages, operation);
+      Pipeline<Config>::run(jagged.logicalStages, operation);
     }
     else {
+      constexpr bool single = cuda::std::is_same_v<Source, PointerCopyArgs<const cuda::std::byte*>>;
       const int peers = srcArgs.n;
       const size_t fullTiles = bytes / Config::STAGE_BYTES;
       const size_t fullStages = fullTiles * peers;
-      int predicatedStages = bytes % Config::STAGE_BYTES ? peers : 0;
-      size_t copiedBytes = 0;
-      if (fullStages >= Config::PIPE_STAGES) {
+      // Keep a short multi-source batch and its partial tiles in one pass.
+      const bool copyFullTiles = single || fullStages >= Config::PIPE_STAGES || bytes % Config::STAGE_BYTES == 0;
+      if (copyFullTiles) {
         tendon::CopyPipelineOp<Config, VT, Source, Destination> operation{srcArgs, dstArgs, shared};
         Pipeline<Config>::run(static_cast<int>(fullStages), operation);
-        copiedBytes = fullTiles * Config::STAGE_BYTES;
-      } else {
-        predicatedStages += static_cast<int>(fullStages);
       }
-      if (predicatedStages) {
-        const auto tailSrc = srcArgs.withOffset(copiedBytes);
-        const auto tailDst = dstArgs.withOffset(copiedBytes);
-        const size_t remaining = bytes - copiedBytes;
-        if constexpr (cuda::std::is_same_v<Source, PointerCopyArgs<const cuda::std::byte*>>) {
-          Atom<700, Config_>::copy(tailDst, tailSrc, remaining, workspace);
-        } else {
-          const int vectors = static_cast<int>(remaining / sizeof(VT));
-          using Op = tendon::PredicatedCopyOp<Config, VT, decltype(tailSrc), decltype(tailDst), int>;
-          Op operation{{tailSrc, tailDst, shared}, vectors};
-          Pipeline<Config>::run(predicatedStages < Config::PIPE_STAGES ? Config::PIPE_STAGES : predicatedStages, operation);
-        }
+
+      const size_t copiedBytes = copyFullTiles ? fullTiles * Config::STAGE_BYTES : 0;
+      const size_t remaining = bytes - copiedBytes;
+      if (!remaining) return;
+      const auto tailSrc = srcArgs.withOffset(copiedBytes);
+      const auto tailDst = dstArgs.withOffset(copiedBytes);
+      if constexpr (single) {
+        Atom<700, Config_>::copy(tailDst, tailSrc, remaining, workspace);
+      } else {
+        const int vectors = static_cast<int>(remaining / sizeof(VT));
+        using Op = tendon::PredicatedCopyOp<Config, VT, decltype(tailSrc), decltype(tailDst), int>;
+        Op operation{{tailSrc, tailDst, shared}, vectors};
+        const int stages = static_cast<int>(cuda::ceil_div(remaining, Config::STAGE_BYTES)) * peers;
+        Pipeline<Config>::run(stages, operation);
       }
     }
   }

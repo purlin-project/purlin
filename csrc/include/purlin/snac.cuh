@@ -1,5 +1,6 @@
 #ifndef PURLIN_SNAC_CUH
 #define PURLIN_SNAC_CUH
+#include <cassert>
 #include "base.cuh"
 #include "context.cuh"
 #include "epoch.cuh"
@@ -45,12 +46,13 @@ namespace purlin {
     const int collBlocks; // Blocks covered by epoch bookkeeping; normally equal to blocks.
     const int bIdx = static_cast<int>(blockIdx.x);
     const int headBlocks = 0; // Set by the launcher for a composed packet collective.
+    const unsigned chunkSize = 0;
 
     __device__ __forceinline__
     SnacArgs<int> forGroup(int first, int count) const {
       return {.dst = dst, .src = src, .bytes = bytes, .workspace = workspace,
               .sizes = sizes, .inSizes = inSizes, .blocks = count,
-              .collBlocks = collBlocks, .bIdx = bIdx - first};
+              .collBlocks = collBlocks, .bIdx = bIdx - first, .chunkSize = chunkSize};
     }
   };
 
@@ -168,6 +170,7 @@ namespace purlin {
 
     struct Window {
       size_t stride;
+      unsigned chunkSize;
       cuda::fast_mod_div<size_t> slots{1};
     };
 
@@ -219,12 +222,15 @@ namespace purlin {
         }
       }
 
-      Window window{.stride = args.bytes};
+      constexpr unsigned fixedChunk = TPolicy::CHUNK_SIZE;
+      Window window{.stride = args.bytes, .chunkSize = fixedChunk == DYNAMIC_CHUNK_SIZE ? args.chunkSize : fixedChunk};
       if constexpr (cyclic) {
-        const size_t capacity = scattered || seam == Seam::tail ? ctx.stagingTRSize / ctx.world_l : ctx.stagingTRSize;
-        const size_t slots = cuda::ceil_div(capacity, TPolicy::CHUNK_SIZE);
+        const unsigned capacity = scattered || seam == Seam::tail ? ctx.stagingTRSize / ctx.world_l : ctx.stagingTRSize;
+        // Cyclic staging can only reuse complete slots within each shard's region.
+        if (capacity < window.chunkSize) window.chunkSize = cuda::round_down(capacity, alignment);
+        const size_t slots = capacity / window.chunkSize;
         window.slots = cuda::fast_mod_div{slots < MAX_CHUNKS ? slots : MAX_CHUNKS};
-        window.stride = slots * TPolicy::CHUNK_SIZE;
+        window.stride = static_cast<size_t>(window.slots) * window.chunkSize;
       }
 
       constexpr int puts = seam == Seam::tail ? 0 : TPolicy::STAGE_BLOCKS;
@@ -233,7 +239,7 @@ namespace purlin {
       } else {
         consume<Element>(args.forGroup(puts, static_cast<int>(args.blocks) - puts), ctx, epoch, window);
       }
-      const auto next = chunkedNextEpoch(epoch.epoch, cuda::ceil_div(maxBytes, TPolicy::CHUNK_SIZE));
+      const auto next = chunkedNextEpoch(epoch.epoch, cuda::ceil_div(maxBytes, window.chunkSize));
       markEpoch<PurlinAtom>(ctx, cta, args.collBlocks, next);
       if constexpr (variable && !transposedV) {
         awaitVarlenSignal<PurlinAtom>(ctx, epoch.senseBit, epoch.nextEpoch, cta);
@@ -296,12 +302,12 @@ namespace purlin {
       if constexpr (variableShards) prefixSum(sizes, offsets, ctx.world);
       auto* staging = ctx.staging[ctx.rank] + epoch.trStagingPrefix;
       size_t nextRefreshRound = 0;
-      for (size_t round = 0, offset = 0; offset < extent; ++round, offset += TPolicy::CHUNK_SIZE) {
+      for (size_t round = 0, offset = 0; offset < extent; ++round, offset += w.chunkSize) {
         const size_t slot = cyclic ? round % w.slots : round;
         const uint64_t flag = epoch.nextEpoch + round;
         if constexpr (variableShards) {
           if (round == nextRefreshRound) {
-            nextRefreshRound = activeSetRefresh(*active, sizes, ctx, round, offset, TPolicy::CHUNK_SIZE, args);
+            nextRefreshRound = activeSetRefresh(*active, sizes, ctx, round, offset, w.chunkSize, args);
           }
         }
         const int peers = variableShards ? active->count : static_cast<int>(ctx.world);
@@ -318,7 +324,7 @@ namespace purlin {
           }
         }
         const Byte* srcBase = args.src + offset;
-        Byte* dstBase = staging + slot * TPolicy::CHUNK_SIZE;
+        Byte* dstBase = staging + slot * w.chunkSize;
         if constexpr (variableShards) {
           ShardArgs src{.base = srcBase, .stride = args.bytes, .offsets = offsets,
             .peers = active->peers(), .starts = active->starts(ctx.world), .n = cuda::fast_mod_div<int>{peers}};
@@ -332,11 +338,11 @@ namespace purlin {
         }
         else {
           const size_t remaining = extent - offset;
-          const int chunkBytes = static_cast<int>(remaining < TPolicy::CHUNK_SIZE ? remaining : TPolicy::CHUNK_SIZE);
+          const int chunkBytes = static_cast<int>(remaining < w.chunkSize ? remaining : w.chunkSize);
           const auto [bytes, start] = partition<alignment>(chunkBytes, args.blocks, args.bIdx);
           if constexpr (scattered) {
-            StridedCopyArgs src{.address = srcBase + start, .stride = args.bytes, .n = ctx.world};
-            StridedCopyArgs dst{.address = dstBase + start, .stride = w.stride, .n = ctx.world};
+            const StridedCopyArgs<const Byte*, decltype(ctx.world)> src{.address = srcBase + start, .stride = args.bytes, .n = ctx.world};
+            const StridedCopyArgs<Byte*, decltype(ctx.world)> dst{.address = dstBase + start, .stride = w.stride, .n = ctx.world};
             PurlinAtom::copy(dst, src, bytes, args.workspace);
           }
           else {
@@ -376,15 +382,15 @@ namespace purlin {
         }
       }
       size_t nextRefreshRound = 0;
-      for (size_t round = 0, offset = 0; offset < extent; ++round, offset += TPolicy::CHUNK_SIZE) {
+      for (size_t round = 0, offset = 0; offset < extent; ++round, offset += w.chunkSize) {
         const size_t remaining = extent - offset;
-        const int bytes = static_cast<int>(remaining < TPolicy::CHUNK_SIZE ? remaining : TPolicy::CHUNK_SIZE);
+        const int bytes = static_cast<int>(remaining < w.chunkSize ? remaining : w.chunkSize);
         const size_t slot = cyclic ? round % w.slots : round;
-        const size_t base = epoch.trStagingPrefix + region + slot * TPolicy::CHUNK_SIZE;
+        const size_t base = epoch.trStagingPrefix + region + slot * w.chunkSize;
         const uint64_t flag = epoch.nextEpoch + round;
         if constexpr (variableCopy) {
           if (round == nextRefreshRound) {
-            nextRefreshRound = activeSetRefresh(*active, args.sizes, ctx, round, offset, TPolicy::CHUNK_SIZE, args, sources);
+            nextRefreshRound = activeSetRefresh(*active, args.sizes, ctx, round, offset, w.chunkSize, args, sources);
           }
         }
         const int peers = variableCopy ? active->count : static_cast<int>(ctx.world);
@@ -403,7 +409,7 @@ namespace purlin {
             constexpr auto store = seam == Seam::head ? ReduceResult::multicast : ReduceResult::unicast;
             PurlinAtom::template reduce<store, ro>(dst, ctx.mcStagingTR + base + start, slice, peers, args.workspace);
           } else {
-            const MultiCopyArgs src{.addresses = sources, .byteOffset = base + start};
+            const MultiCopyArgs<decltype(ctx.world)> src{.addresses = sources, .n = ctx.world, .byteOffset = base + start};
             PurlinAtom::template reduce<ReduceResult::unicast, ro>(dst, src, slice, ctx.world, args.workspace);
           }
         }
@@ -552,14 +558,15 @@ namespace purlin {
       typename Detail::template PacketSource<Args> src{
         .args = args,
         .localShard = reinterpret_cast<const Word*>(args.src + localOffset),
-        .n = op == ConsumeOp::copy ? 1 : static_cast<int>(args.world)
+        .n = static_cast<int>(args.world)
       };
       if constexpr (op == ConsumeOp::copy) {
         using Copy = typename Detail::template PacketCopy<Args>;
-        Detail::forCopyTiles(args, [&](int peer, size_t first, size_t outputWord, size_t bytes) {
+        Detail::forCopyTiles(args, [&](int peer, int stride, int count, size_t first, size_t outputWord, size_t bytes) {
+          src.n = count;
           src.firstWord = first;
           const typename Detail::template PacketDestination<Copy> dst{.operation = {
-            .src = src, .dst = reinterpret_cast<Word*>(args.dst) + outputWord, .peer = peer}};
+            .src = src, .dst = reinterpret_cast<Word*>(args.dst) + outputWord, .peer = peer, .stride = stride}};
           PurlinAtom::copy(dst, src, bytes, nullptr);
         });
       } else {
@@ -633,13 +640,18 @@ namespace purlin {
         size_t firstWord = 0;
 
         __device__ __forceinline__
-        Word load(int peer, size_t index) const {
+        LRP fetch(int peer, size_t index, bool wait = false) const {
           const size_t word = firstWord + index;
           if constexpr (seam != Seam::tail) {
-            if (peer == args.rank) return localShard[word];
+            if (peer == args.rank) return {localShard[word], args.flag};
           }
           const auto* packets = reinterpret_cast<const LRP*>(args.localStaging + peer * args.bufferStride);
-          return packets[word].read(args.flag);
+          return wait ? packets[word].wait(args.flag) : packets[word].load();
+        }
+
+        __device__ __forceinline__
+        Word load(int peer, size_t index) const {
+          return fetch(peer, index, true).data;
         }
 
         __device__ __forceinline__
@@ -654,16 +666,26 @@ namespace purlin {
         const PacketSource<Args>& src;
         Word* dst;
         int peer;
+        int stride;
         struct State {};
 
         template<int>
         __device__ __forceinline__
         State beginGroup() const { return {}; }
 
-        template<int>
+        template<int BatchSize>
         __device__ __forceinline__
-        void consume(const State&, int, size_t index, int) const {
-          dst[index] = src.load(peer, index);
+        void consume(const State&, int, size_t index, int firstSource) const {
+          // Issue independent loads before polling any incomplete packet.
+          LRP values[BatchSize];
+          purlin::static_for<BatchSize>([&](auto p) {
+            values[p] = src.fetch(peer + (firstSource + p) * stride, index);
+          });
+          purlin::static_for<BatchSize>([&](auto p) {
+            const int delta = (firstSource + p) * stride;
+            dst[index + delta * (src.args.bytes / wordBytes)] =
+              values[p].flag == src.args.flag ? values[p].data : src.load(peer + delta, index);
+          });
         }
 
         template<int>
@@ -774,14 +796,19 @@ namespace purlin {
         constexpr size_t tileWords = Config::THREADS;
         const size_t rowWords = alignUp((variable ? args.maxBytes : args.bytes) / wordBytes, tileWords);
         const int rows = static_cast<int>(args.world) - static_cast<int>(args.isInPlace);
-        forPacketTiles(args, rows * rowWords, [&](size_t position, size_t) {
+        if (rowWords == 0) return;
+        const int tiles = static_cast<int>(rowWords / tileWords);
+        const int peerStride = variable || args.isInPlace ? rows :
+          cuda::std::min(rows, cuda::std::max(1, args.blocks / tiles));
+        forPacketTiles(args, peerStride * rowWords, [&](size_t position, size_t) {
           const int row = static_cast<int>(position / rowWords);
           const int peer = row + (args.isInPlace && row >= args.rank);
           const size_t first = position % rowWords;
           const size_t words = (variable ? args.sizes[peer] : args.bytes) / wordBytes;
           if (first >= words) return;
           const size_t offset = variable ? args.offsets[peer] / wordBytes : peer * words;
-          runTile(peer, first, offset + first, (words - first < tileWords ? words - first : tileWords) * wordBytes);
+          const int count = 1 + (rows - 1 - row) / peerStride;
+          runTile(peer, peerStride, count, first, offset + first, (words - first < tileWords ? words - first : tileWords) * wordBytes);
         });
       }
     };

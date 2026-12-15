@@ -47,6 +47,7 @@ namespace purlin {
     unicast
   };
   static constexpr size_t LAT_THRESHOLD_DEFAULT = 0;
+  static constexpr size_t DYNAMIC_CHUNK_SIZE = 0; // Supplied by the launcher.
   template<
     int putBlocks,
     size_t chunkSize,
@@ -54,7 +55,7 @@ namespace purlin {
     StagingMode stagingMode
   >
   struct TransformationPolicy {
-    static_assert(putBlocks > 0 && chunkSize > 0);
+    static_assert(putBlocks > 0);
     static constexpr int STAGE_BLOCKS = putBlocks;
     static constexpr size_t CHUNK_SIZE = chunkSize;
     static constexpr size_t LATENCY_THRESHOLD = latencyThreshold;

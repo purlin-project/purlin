@@ -10,7 +10,7 @@
 #include <purlin/benchmark/purlin_report.cuh>
 #include <purlin/benchmark/purlin_runtime.cuh>
 
-#include <purlin/host/reduceScatter.cuh>
+#include <purlin/hostV2/collectives.cuh>
 
 using DataType = __nv_bfloat16;
 int main(int argc, char** argv) {

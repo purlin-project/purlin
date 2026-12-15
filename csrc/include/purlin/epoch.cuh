@@ -38,7 +38,6 @@ namespace purlin {
   }
   __device__ __forceinline__
   static void waitUntilAtLeast(uint64_t* __restrict__ const& signal, const uint64_t flag) {
-    // Epoch signals reside in global memory and synchronize across devices.
     uint64_t value;
     do {
       asm volatile("ld.relaxed.sys.global.u64 %0, [%1];"

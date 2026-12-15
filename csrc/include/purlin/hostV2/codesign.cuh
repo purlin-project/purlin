@@ -5,6 +5,7 @@
 #ifndef PURLIN_CODESIGN_CUH
 #define PURLIN_CODESIGN_CUH
 #include <purlin/base.cuh>
+#include <purlin/packet.cuh>
 namespace purlin {
   template<int arch, Regime regime>
   requires(arch >= 700)
@@ -33,11 +34,10 @@ namespace purlin {
   
   template<int arch>
   struct Policy<arch, Regime::latency> {
-    static constexpr int THREADS = 128;
-    static constexpr int WORLD_UNROLL = 8;
-    static constexpr int UNROLL_FACTOR = 2;
+    static constexpr int THREADS = 256;
+    static constexpr int WORLD_UNROLL = 2;
+    static constexpr int UNROLL_FACTOR = 1;
     static constexpr int ALIGNMENT = sizeof(LRP::RT);
-
   };
   template<int arch>
   struct Policy<arch, Regime::throughput> {
@@ -52,8 +52,9 @@ namespace purlin {
     static constexpr int CONSUMER_CTAS =
       cuda::std::min(MAX_CONSUMER_CTAS,
         BDP / (ATOM_STAGE_BYTES * ATOM_PIPE_STAGES));
-    static constexpr int STAGING_CTAS = 8;
-    static constexpr size_t CHUNK_SIZE = ATOM_STAGE_BYTES * CONSUMER_CTAS;
+    static constexpr int STAGING_CTAS = 16;
+    static constexpr size_t CHUNK_SIZE = 1024UL * 1024UL;
+    static_assert(CHUNK_SIZE >= ATOM_STAGE_BYTES * CONSUMER_CTAS);
   };
 }
 #endif //PURLIN_CODESIGN_CUH
