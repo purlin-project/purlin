@@ -8,7 +8,7 @@
 #include <purlin/benchmark/purlin_report.cuh>
 #include <purlin/benchmark/purlin_runtime.cuh>
 
-#include <purlin/host/all2all.cuh>
+#include <purlin/hostV2/collectives.cuh>
 
 int main(int argc, char** argv) {
   try {

@@ -4,7 +4,6 @@
 
 #ifndef PURLIN_CONSTANTS_CUH
 #define PURLIN_CONSTANTS_CUH
-#include <cuda/cmath>
 namespace purlin {
   constexpr int WARP_SIZE = 32;
 #if (ARCH >= 1000) && ((__CUDACC_VER_MAJOR__ >= 13) || ((__CUDACC_VER_MAJOR__ == 12) && (__CUDACC_VER_MINOR__ >= 9)))
@@ -12,13 +11,12 @@ namespace purlin {
 #else
   constexpr int MAX_ACCESS_ALIGNMENT = 16;
 #endif
-  constexpr auto MAX_RANKS_PER_DOMAIN = 16;
+  constexpr auto MAX_RANKS_PER_DOMAIN = 128;
   static_assert(sizeof(cuda::std::byte*) == sizeof(size_t));
-  constexpr auto COLLECTIVE_STATE_BYTES = cuda::round_up(
-    MAX_RANKS_PER_DOMAIN * 5 * sizeof(size_t) + 256, 128);
   constexpr auto PACKET_EPOCH_BYTES = 8UL * 1024UL * 1024UL;
   constexpr auto MIN_CHUNK_SIZE = 256 * 1024UL;
   static constexpr size_t MAX_NUM_CTAS = 64;
+  static constexpr auto SMEM_ALIGNMENT = 128;
   constexpr auto MAX_STAGING_SIZE = 256 * 1024UL * 1024;
   constexpr auto MAX_CHUNKS = MAX_STAGING_SIZE / MIN_CHUNK_SIZE;
 }

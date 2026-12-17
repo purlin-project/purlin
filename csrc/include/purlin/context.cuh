@@ -19,15 +19,13 @@ namespace purlin {
     cuda::std::byte** stagingLR = nullptr; // [2, PACKET_EPOCH_BYTES], symmetric
     cuda::std::byte** staging = nullptr; // [2, stagingTRSize], symmetric
     cuda::std::byte* mcStagingTR = nullptr; // multicast (NVLS) mapping of staging, or null
-    uint64_t** signals = nullptr; // [world], symmetric
-    uint64_t** gatherSignals = nullptr; // [world], symmetric
-    // Cyclic-staging backpressure: entry r on rank p carries the last chunk flag
-    // rank r has drained from p's staging.
-    uint64_t** consumedSignals = nullptr; // [world], symmetric
+    uint64_t** stageEndSignals = nullptr; // [world], symmetric
+    uint64_t** headEndSignals = nullptr; // [world], symmetric
+    uint64_t** tailEndSignals = nullptr; // [world], symmetric
     uint64_t* epochs = nullptr; // [MAX_NUM_CTAS]
-    uint32_t* putCounter = nullptr; // [world, maxChunks]
-    uint32_t* redCounter = nullptr; // [maxChunks]
-    uint32_t* consumedCounter = nullptr; // [world, maxChunks]
+    uint32_t* stageChunkArrivals = nullptr; // [maxChunks]
+    uint32_t* headChunkArrivals = nullptr; // [maxChunks]
+    uint32_t* tailChunkArrivals = nullptr; // [maxChunks]
     size_t stagingTRSize = 0;
     size_t packetStride = 0;
     /*state for variable length collectives*/
@@ -36,11 +34,7 @@ namespace purlin {
     VState vState;
     /**************************************/
     cuda::fast_mod_div<int, true> world{2}; // must be > 1
-    cuda::fast_mod_div<int> actualWorld{1};
     cuda::fast_mod_div<size_t, true> world_l{2}; // API compatibility
-    int stagingBlocks = 1;
-    // Chunk slots per cyclic window
-    cuda::fast_mod_div<int> cyclicSlots{1};
     int rank = 0;
     static_assert(cuda::std::is_trivially_copyable_v<cuda::fast_mod_div<int>>);
   };

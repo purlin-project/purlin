@@ -7,10 +7,6 @@
 #include <cuda/cmath>
 #include "constants.cuh"
 namespace purlin {
-  enum class Regime {
-    latency,
-    throughput
-  };
   enum class MemType {
     unicast,
     multimem
@@ -35,12 +31,10 @@ namespace purlin {
     static constexpr int ELEMS_PER_THREAD = stageExtent;
     static constexpr int UNROLL_FACTOR = unrollFactor == AUTO ? 2 : unrollFactor;
     static constexpr int ALIGNMENT_BYTES = AlignmentBytes == AUTO ? 16 : AlignmentBytes;
-    static constexpr int WORLD_UNROLL = worldUnroll == AUTO ? 2 : worldUnroll;
+    static constexpr int WORLD_UNROLL = worldUnroll == AUTO ? 8 : worldUnroll;
     static constexpr int GMEM_ACCESS_ALIGNMENT_BYTES = gmemAccessAlignment;
     static constexpr MemType MEMTYPE = memType;
-    // Register-pipeline depth of the multimem reduce
-    // AUTO matches the smem pipeline's steady state per thread.
-    static constexpr int MM_DEPTH = mmDepth == AUTO ? PIPE_STAGES * ELEMS_PER_THREAD : mmDepth;
+    static constexpr int MM_DEPTH = mmDepth == AUTO ? PIPE_STAGES : mmDepth;
 
     // assertions
     static_assert(UNROLL_FACTOR > 0);
@@ -65,6 +59,18 @@ namespace purlin {
     C::GMEM_ACCESS_ALIGNMENT_BYTES,
     MemType::multimem,
     mmDepth == AUTO ? C::MM_DEPTH : mmDepth
+  >;
+  template<typename C, int worldUnroll = AUTO>
+  using WithWorldUnroll = Configuration<
+    C::THREADS,
+    C::ALIGNMENT_BYTES,
+    C::PIPE_STAGES,
+    C::ELEMS_PER_THREAD,
+    C::UNROLL_FACTOR,
+    worldUnroll,
+    C::GMEM_ACCESS_ALIGNMENT_BYTES,
+    C::MEMTYPE,
+    C::MM_DEPTH
   >;
 }
 #endif //PURLIN_CONFIGURATION_CUH

@@ -18,5 +18,6 @@
 #include "cortex.cuh" // 1000
 #endif
 #include "collective.cuh"
+#include "transfer.cuh"
 #include "setup.cuh"
 #endif //PURLIN_CORE_CUH

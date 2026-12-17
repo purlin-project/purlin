@@ -28,6 +28,10 @@ namespace purlin {
       static_assert(cuda::std::is_base_of_v<PipelineOperation, Operation>,
         "pipeline operations must implement PipelineOperation");
       constexpr int depth = Config::PIPE_STAGES;
+      if (totalStages < depth) {
+        if (totalStages > 0) runShort(totalStages, operation);
+        return;
+      }
 
       // prime
       purlin::static_for<depth>([&](auto stage) {
@@ -52,6 +56,23 @@ namespace purlin {
         const auto values = operation.read(stage % depth);
         operation.consume(stage, values);
       });
+    }
+
+  private:
+    template<typename Operation>
+    __device__ __forceinline__
+    static void runShort(int stages, Operation& operation) {
+      #pragma unroll 1
+      for (int i = 0; i < stages; ++i) {
+        operation.prefetch(i, i);
+        operation.commit();
+      }
+      operation.template wait<0>();
+      #pragma unroll 1
+      for (int i = 0; i < stages; ++i) {
+        operation.advance();
+        operation.consume(i, operation.read(i));
+      }
     }
   };
 

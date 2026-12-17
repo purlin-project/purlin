@@ -99,7 +99,8 @@ To call a collective, pass the context you created on the host like below
 #include <purlin/core.cuh>
 template<typename PurlinAtom, typename CollConfig>
 __global__ void allGatherKernel(const cuda::std::byte* src, cuda::std::byte* dst,
-                            size_t bytesPerRank, const __grid_constant__ purlin::Context ctx) {
+                            size_t bytesPerRank, int stageBlocks, unsigned chunkSize,
+                            const __grid_constant__ purlin::Context ctx) {
   extern __shared__ __align__(128) cuda::std::byte workspace[];
   // do some work
   const int blocks = static_cast<int>(gridDim.x);
@@ -110,7 +111,9 @@ __global__ void allGatherKernel(const cuda::std::byte* src, cuda::std::byte* dst
     .workspace = workspace,
     .blocks = blocks,
     .collBlocks = blocks,
-    .bIdx = static_cast<int>(blockIdx.x)
+    .bIdx = static_cast<int>(blockIdx.x),
+    .stageBlocks = stageBlocks,
+    .chunkSize = chunkSize
   };
   purlin::allGather<PurlinAtom, CollConfig>(args, ctx);
   // do some other work
@@ -120,6 +123,9 @@ __global__ void allGatherKernel(const cuda::std::byte* src, cuda::std::byte* dst
 Use `PurlinAtom::THREADS` threads per block. See [here](csrc/examples/ag/ag.cu) for a more complete example
 
 Exactly `args.blocks` CTAs must enter the collective, where each CTA has `PurlinAtom::THREADS` threads.
+For throughput, use `TransformationPolicy<chunkSize, latencyThreshold, stagingMode>` and pass
+`stageBlocks` at launch. Reserve at least one CTA each for staging and consumption.
+With `DYNAMIC_CHUNK_SIZE`, also pass the chunk size in bytes at launch.
 
 </details>
 

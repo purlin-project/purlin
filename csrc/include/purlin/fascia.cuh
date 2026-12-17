@@ -4,19 +4,22 @@
 
 #ifndef PURLIN_FASCIA_CUH
 #define PURLIN_FASCIA_CUH
+#include "atom.cuh"
 #include "base.cuh"
 #include "pipeline.cuh"
 #include "static_for.cuh"
 
 namespace purlin::fascia {
-  template<typename Config, typename Dest, typename Src>
+  template<typename Config, typename Dest, typename Src, bool jagged = false>
   struct CopyOperation : VectorPipelineOp {
+    static constexpr int vectorBytes = jagged ? Config::ALIGNMENT_BYTES : Config::GMEM_ACCESS_ALIGNMENT_BYTES;
     using Element = typename AlignedType<Config::ALIGNMENT_BYTES>::type;
-    using Value = AlignedArray<Element, Config::GMEM_ACCESS_ALIGNMENT_BYTES / sizeof(Element)>;
+    using Value = AlignedArray<Element, vectorBytes / sizeof(Element)>;
 
     struct State {};
     const Dest& dst;
     const Src& src;
+    [[no_unique_address]] cuda::std::conditional_t<jagged, const int*, State> vectors{};
 
     template<int Vectors>
     __device__ __forceinline__
@@ -26,11 +29,20 @@ namespace purlin::fascia {
     __device__ __forceinline__
     void consume(State&, int, size_t index, int firstSource) const {
       Value values[BatchSize];
+      bool valid[BatchSize];
       purlin::static_for<BatchSize>([&](auto p) {
-        const auto* __restrict__ source = reinterpret_cast<const Value*>(src.advance(firstSource + p));
+        const int shard = firstSource + p;
+        if constexpr (jagged) {
+          valid[p] = index < static_cast<size_t>(vectors[shard]);
+          if (!valid[p]) return;
+        }
+        const auto* __restrict__ source = reinterpret_cast<const Value*>(src.advance(shard));
         values[p] = purlin::load(source + index);
       });
       purlin::static_for<BatchSize>([&](auto p) {
+        if constexpr (jagged) {
+          if (!valid[p]) return;
+        }
         auto* __restrict__ destination = reinterpret_cast<Value*>(dst.advance(firstSource + p));
         purlin::store(destination + index, values[p]);
       });
@@ -152,25 +164,31 @@ struct purlin::Atom<700, Cfg_> {
     typename Workspace>
   __device__ __forceinline__
   static void copy(const Dest& dst, const Src& src, const size_t& bytes, const Workspace& /*workspace is not needed*/) {
-    static_assert(
-      (cuda::std::is_base_of_v<CopyArgs, Dest> || cuda::std::is_convertible_v<const Dest&, cuda::std::byte*>)
-    && (cuda::std::is_base_of_v<CopyArgs, Src> || cuda::std::is_convertible_v<const Src&, const cuda::std::byte*>));
+    static_assert(isJaggedCopy<Dest> || cuda::std::is_base_of_v<CopyArgs, Dest>
+      || cuda::std::is_convertible_v<const Dest&, cuda::std::byte*>);
+    static_assert(isJaggedCopy<Src> || cuda::std::is_base_of_v<CopyArgs, Src>
+      || cuda::std::is_convertible_v<const Src&, const cuda::std::byte*>);
     const auto& dstArgs = asCopyArgs<cuda::std::byte*>(dst);
     const auto& srcArgs = asCopyArgs<const cuda::std::byte*>(src);
-    if constexpr(requires { dst.operation; } || requires { src.operation; }) {
-      if constexpr (requires { dst.operation; }) {
-        VectorPipeline<Config>::run(bytes / GMEM_ACCESS_ALIGNMENT_BYTES, srcArgs.n, dst.operation);
-      }
-      else {
-        VectorPipeline<Config>::run(bytes / GMEM_ACCESS_ALIGNMENT_BYTES, srcArgs.n, src.operation);
-      }
-    }
-    else {
-      using Operation = fascia::CopyOperation<
-      Config,
-      cuda::std::remove_cvref_t<decltype(dstArgs)>,
-      cuda::std::remove_cvref_t<decltype(srcArgs)>
-    >;
+    constexpr bool jagged = isJaggedCopy<Dest> || isJaggedCopy<Src>;
+    using Operation = fascia::CopyOperation<Config, cuda::std::remove_cvref_t<decltype(dstArgs)>,
+      cuda::std::remove_cvref_t<decltype(srcArgs)>, jagged>;
+    if constexpr (jagged) {
+      const auto& batch = [&]() -> const auto& {
+        if constexpr (isJaggedCopy<Src>) return src;
+        else return dst;
+      }();
+      const int stages = batch.logicalStages;
+      if (stages == 0) return;
+      const int tiles = (stages - 1) / srcArgs.n + 1;
+      const size_t vectors = static_cast<size_t>(tiles) * Config::THREADS * Config::ELEMS_PER_THREAD;
+      const Operation operation{.dst = dstArgs, .src = srcArgs, .vectors = batch.vectors};
+      VectorPipeline<Config>::run(vectors, srcArgs.n, operation);
+    } else if constexpr (requires { dst.operation; }) {
+      VectorPipeline<Config>::run(bytes / GMEM_ACCESS_ALIGNMENT_BYTES, srcArgs.n, dst.operation);
+    } else if constexpr (requires { src.operation; }) {
+      VectorPipeline<Config>::run(bytes / GMEM_ACCESS_ALIGNMENT_BYTES, srcArgs.n, src.operation);
+    } else {
       const Operation operation{.dst = dstArgs, .src = srcArgs};
       VectorPipeline<Config>::run(bytes / GMEM_ACCESS_ALIGNMENT_BYTES, srcArgs.n, operation);
     }

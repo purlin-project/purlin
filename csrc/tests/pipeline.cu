@@ -3,10 +3,31 @@
 #include <stdexcept>
 #include <vector>
 
+#include <cuda/ptx>
 #include <cuda/std/array>
+#include <purlin/partition.cuh>
 #include <purlin/pipeline.cuh>
 
 namespace {
+constexpr bool checkStagePartitions() {
+  constexpr int stage = 8192, blocks = 12, alignment = 16;
+  for (int bytes : {0, 16, 4096, blocks * stage - alignment, blocks * stage,
+                    128 * stage, 128 * stage + alignment}) {
+    int end = 0;
+    for (int i = 0; i < blocks; ++i) {
+      const auto [slice, start] = purlin::partitionStages<stage, alignment>(bytes, blocks, i);
+      if (start != end || slice % alignment) return false;
+      if (bytes >= blocks * stage) {
+        if (slice < stage || (i != blocks - 1 && slice % stage)) return false;
+      } else if (slice != purlin::partition<alignment>(bytes, blocks, i).bytes) return false;
+      end += slice;
+    }
+    if (end != bytes) return false;
+  }
+  return true;
+}
+static_assert(checkStagePartitions());
+
 template<int stages, int threads = 64>
 struct Config {
   static constexpr int THREADS = threads;
@@ -61,8 +82,12 @@ struct SynchronousOperation : purlin::PipelineOperation {
 
   template<int N>
   __device__ void wait() {
-    const int remaining = totalStages - waits - 1;
-    valid = valid && N == (remaining < C::PIPE_STAGES ? remaining : C::PIPE_STAGES - 1);
+    if (totalStages < C::PIPE_STAGES) {
+      valid = valid && N == 0 && commits == totalStages && consumed == 0;
+    } else {
+      const int remaining = totalStages - waits - 1;
+      valid = valid && N == (remaining < C::PIPE_STAGES ? remaining : C::PIPE_STAGES - 1);
+    }
     ++waits;
   }
 
@@ -86,15 +111,16 @@ __global__ void checkPipeline(const uint32_t* source, uint32_t* destination, int
   extern __shared__ __align__(16) uint32_t workspace[];
   constexpr int groups = warpPipelines ? 2 : 1;
   const auto group = warpPipelines ? threadIdx.x / C::THREADS : 0u;
-  const auto id = warpPipelines ? threadIdx.x % C::THREADS : threadIdx.x;
+  const auto id = warpPipelines ? cuda::ptx::get_sreg_laneid() : threadIdx.x;
   const int groupElements = stages * C::THREADS * C::ELEMS_PER_THREAD;
   const auto offset = (blockIdx.x * groups + group) * groupElements;
   auto* groupWorkspace = workspace + group * C::PIPE_STAGES * C::THREADS * C::ELEMS_PER_THREAD;
   SynchronousOperation<C> operation{
     source + offset, destination + offset, groupWorkspace, stages, id};
   purlin::Pipeline<C>::run(stages, operation);
+  const int expectedWaits = stages > 0 && stages < C::PIPE_STAGES ? 1 : stages;
   if (!operation.valid || operation.commits != stages || operation.advances != stages ||
-      operation.waits != stages || operation.consumed != stages) {
+      operation.waits != expectedWaits || operation.consumed != stages) {
     atomicAdd(errors, 1);
   }
 }
@@ -109,9 +135,9 @@ void runCase(int stages) {
   constexpr int blocks = 3;
   constexpr int groups = warpPipelines ? 2 : 1;
   const int count = blocks * groups * stages * C::THREADS * C::ELEMS_PER_THREAD;
-  const size_t bytes = count * sizeof(uint32_t);
-  std::vector<uint32_t> source(count);
-  std::vector<uint32_t> result(count);
+  const size_t bytes = (count + 1) * sizeof(uint32_t);
+  std::vector<uint32_t> source(count + 1);
+  std::vector<uint32_t> result(count + 1);
   for (int i = 0; i < count; ++i) source[i] = 17u * i + 3u;
   uint32_t* deviceSource = nullptr;
   uint32_t* deviceDestination = nullptr;
@@ -133,6 +159,7 @@ void runCase(int stages) {
   check(cudaFree(deviceDestination));
   check(cudaFree(deviceErrors));
   if (errors) throw std::runtime_error("Pipeline operation hook ordering failed");
+  if (result[count] != 0) throw std::runtime_error("Pipeline wrote past the final stage");
   for (int i = 0; i < count; ++i) {
     if (result[i] != (source[i] ^ 0x5a5a5a5au)) {
       throw std::runtime_error("Pipeline produced incorrect data");
@@ -142,6 +169,10 @@ void runCase(int stages) {
 
 template<int depth>
 void runDepth() {
+  for (int stages = 0; stages < depth; ++stages) {
+    runCase<depth>(stages);
+    runCase<depth, true>(stages);
+  }
   runCase<depth>(depth); // Priming followed immediately by draining.
   runCase<depth>(depth + 1);
   runCase<depth>(3 * depth + 2); // Multiple wraps of the shared-memory ring.
