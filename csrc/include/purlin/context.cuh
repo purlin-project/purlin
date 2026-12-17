@@ -19,14 +19,13 @@ namespace purlin {
     cuda::std::byte** stagingLR = nullptr; // [2, PACKET_EPOCH_BYTES], symmetric
     cuda::std::byte** staging = nullptr; // [2, stagingTRSize], symmetric
     cuda::std::byte* mcStagingTR = nullptr; // multicast (NVLS) mapping of staging, or null
-    uint64_t** signals = nullptr; // [world], symmetric
-    uint64_t** gatherSignals = nullptr; // [world], symmetric
-    // Entry r on rank p tracks the last chunk rank r released for reuse in p's cyclic staging.
-    uint64_t** consumedSignals = nullptr; // [world], symmetric
+    uint64_t** stageEndSignals = nullptr; // [world], symmetric
+    uint64_t** headEndSignals = nullptr; // [world], symmetric
+    uint64_t** tailEndSignals = nullptr; // [world], symmetric
     uint64_t* epochs = nullptr; // [MAX_NUM_CTAS]
-    uint32_t* putCounter = nullptr; // [maxChunks]
-    uint32_t* redCounter = nullptr; // [maxChunks]
-    uint32_t* consumedCounter = nullptr; // [maxChunks]
+    uint32_t* stageChunkArrivals = nullptr; // [maxChunks]
+    uint32_t* headChunkArrivals = nullptr; // [maxChunks]
+    uint32_t* tailChunkArrivals = nullptr; // [maxChunks]
     size_t stagingTRSize = 0;
     size_t packetStride = 0;
     /*state for variable length collectives*/

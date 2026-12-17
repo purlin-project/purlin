@@ -35,9 +35,9 @@ namespace purlin {
   struct WorkspaceMemory {
     cuda::std::byte** stagingLR; // [2, PACKET_EPOCH_BYTES]
     cuda::std::byte** stagingTR; // [2, stagingTRSize]
-    uint64_t** signals; // [world]
-    uint64_t** gatherSignals; // [world]
-    uint64_t** consumedSignals; // [world]
+    uint64_t** stageEndSignals; // [world]
+    uint64_t** headEndSignals; // [world]
+    uint64_t** tailEndSignals; // [world]
     LRP** varLenSignals; // [2, world]
     cuda::std::byte* mcStagingTR = nullptr;
   };
@@ -56,22 +56,22 @@ namespace purlin {
     using ET = cuda::std::remove_pointer_t<decltype(ctx.epochs)>;
     CHECK_CUDA(cudaMallocAsync(&ctx.epochs, sizeof(ET) * purlin::MAX_NUM_CTAS, stream));
     CHECK_CUDA(cudaMemsetAsync(ctx.epochs, 0, sizeof(ET) * purlin::MAX_NUM_CTAS, stream));
-    using PCT = cuda::std::remove_pointer_t<decltype(ctx.putCounter)>;
-    CHECK_CUDA(cudaMallocAsync(&ctx.putCounter, sizeof(PCT) * MAX_CHUNKS, stream));
-    CHECK_CUDA(cudaMemsetAsync(ctx.putCounter, 0, sizeof(PCT) * MAX_CHUNKS, stream));
-    using RCT = cuda::std::remove_pointer_t<decltype(ctx.redCounter)>;
-    CHECK_CUDA(cudaMallocAsync(&ctx.redCounter, sizeof(RCT) * MAX_CHUNKS, stream));
-    CHECK_CUDA(cudaMemsetAsync(ctx.redCounter, 0, sizeof(RCT) * MAX_CHUNKS, stream));
-    using CCT = cuda::std::remove_pointer_t<decltype(ctx.consumedCounter)>;
-    CHECK_CUDA(cudaMallocAsync(&ctx.consumedCounter, sizeof(CCT) * MAX_CHUNKS, stream));
-    CHECK_CUDA(cudaMemsetAsync(ctx.consumedCounter, 0, sizeof(CCT) * MAX_CHUNKS, stream));
+    using PCT = cuda::std::remove_pointer_t<decltype(ctx.stageChunkArrivals)>;
+    CHECK_CUDA(cudaMallocAsync(&ctx.stageChunkArrivals, sizeof(PCT) * MAX_CHUNKS, stream));
+    CHECK_CUDA(cudaMemsetAsync(ctx.stageChunkArrivals, 0, sizeof(PCT) * MAX_CHUNKS, stream));
+    using RCT = cuda::std::remove_pointer_t<decltype(ctx.headChunkArrivals)>;
+    CHECK_CUDA(cudaMallocAsync(&ctx.headChunkArrivals, sizeof(RCT) * MAX_CHUNKS, stream));
+    CHECK_CUDA(cudaMemsetAsync(ctx.headChunkArrivals, 0, sizeof(RCT) * MAX_CHUNKS, stream));
+    using CCT = cuda::std::remove_pointer_t<decltype(ctx.tailChunkArrivals)>;
+    CHECK_CUDA(cudaMallocAsync(&ctx.tailChunkArrivals, sizeof(CCT) * MAX_CHUNKS, stream));
+    CHECK_CUDA(cudaMemsetAsync(ctx.tailChunkArrivals, 0, sizeof(CCT) * MAX_CHUNKS, stream));
     CHECK_CUDA(cudaMallocAsync(&ctx.sizes, 2 * sizeof(size_t) * world, stream));
     ctx.staging = w.stagingTR;
     ctx.stagingLR = w.stagingLR;
     ctx.mcStagingTR = w.mcStagingTR;
-    ctx.signals = w.signals;
-    ctx.gatherSignals = w.gatherSignals;
-    ctx.consumedSignals = w.consumedSignals;
+    ctx.stageEndSignals = w.stageEndSignals;
+    ctx.headEndSignals = w.headEndSignals;
+    ctx.tailEndSignals = w.tailEndSignals;
     ctx.world = cuda::fast_mod_div<int, true>{world};
     ctx.world_l = cuda::fast_mod_div<size_t, true>{static_cast<size_t>(world)};
     ctx.rank = rank;
@@ -95,9 +95,9 @@ namespace purlin {
     const WorkspaceMemory w{
       .stagingLR = stagingLR,
       .stagingTR = stagingTR,
-      .signals = signals,
-      .gatherSignals = gatherSignals,
-      .consumedSignals = consumedSignals,
+      .stageEndSignals = signals,
+      .headEndSignals = gatherSignals,
+      .tailEndSignals = consumedSignals,
       .varLenSignals = varLenSignals
     };
     return initialize(rank, world, w, stream, stagingTRSize);
@@ -124,9 +124,9 @@ namespace purlin {
   __host__ __forceinline__
   void finalize(const Context& ctx, cudaStream_t stream) {
     CHECK_CUDA(cudaFreeAsync(ctx.epochs, stream));
-    CHECK_CUDA(cudaFreeAsync(ctx.putCounter, stream));
-    CHECK_CUDA(cudaFreeAsync(ctx.redCounter, stream));
-    CHECK_CUDA(cudaFreeAsync(ctx.consumedCounter, stream));
+    CHECK_CUDA(cudaFreeAsync(ctx.stageChunkArrivals, stream));
+    CHECK_CUDA(cudaFreeAsync(ctx.headChunkArrivals, stream));
+    CHECK_CUDA(cudaFreeAsync(ctx.tailChunkArrivals, stream));
     CHECK_CUDA(cudaFreeAsync(ctx.sizes, stream));
   }
 
@@ -179,8 +179,8 @@ namespace purlin {
       ~State() {
         CHECK_CUDA(cudaStreamSynchronize(stream));
         if (ctx.epochs != nullptr) purlin::finalize(ctx, stream);
-        void* tables[] = {workspace.stagingLR, workspace.stagingTR, workspace.signals,
-          workspace.gatherSignals, workspace.consumedSignals, workspace.varLenSignals};
+        void* tables[] = {workspace.stagingLR, workspace.stagingTR, workspace.stageEndSignals,
+          workspace.headEndSignals, workspace.tailEndSignals, workspace.varLenSignals};
         for (void* table : tables) {
           if (table != nullptr) CHECK_CUDA(cudaFreeAsync(table, stream));
         }
@@ -230,10 +230,10 @@ namespace purlin {
       auto& workspace = state_->workspace;
       workspace.stagingTR = detail::workspacePointerTable<cuda::std::byte>(allocation.peers, 0, stream);
       workspace.stagingLR = detail::workspacePointerTable<cuda::std::byte>(allocation.peers, 2 * stagingTRSize, stream);
-      workspace.signals = detail::workspacePointerTable<uint64_t>(allocation.peers, signalOffset, stream);
-      workspace.gatherSignals = detail::workspacePointerTable<uint64_t>(allocation.peers,
+      workspace.stageEndSignals = detail::workspacePointerTable<uint64_t>(allocation.peers, signalOffset, stream);
+      workspace.headEndSignals = detail::workspacePointerTable<uint64_t>(allocation.peers,
         signalOffset + world * sizeof(uint64_t), stream);
-      workspace.consumedSignals = detail::workspacePointerTable<uint64_t>(allocation.peers,
+      workspace.tailEndSignals = detail::workspacePointerTable<uint64_t>(allocation.peers,
         signalOffset + 2 * world * sizeof(uint64_t), stream);
       workspace.varLenSignals = detail::workspacePointerTable<LRP>(allocation.peers, lengthOffset, stream);
       if (std::getenv("PURLIN_DISABLE_MULTIMEM") == nullptr) {

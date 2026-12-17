@@ -110,9 +110,9 @@ void checkWorkspace(const purlin::Context& ctx) {
     Region regions[] = {
       {reinterpret_cast<uintptr_t>(peerPointer(ctx.staging, peer)), 2 * ctx.stagingTRSize, purlin::MAX_ACCESS_ALIGNMENT},
       {reinterpret_cast<uintptr_t>(peerPointer(ctx.stagingLR, peer)), 2 * purlin::PACKET_EPOCH_BYTES, purlin::MAX_ACCESS_ALIGNMENT},
-      {reinterpret_cast<uintptr_t>(peerPointer(ctx.signals, peer)), world * sizeof(uint64_t), alignof(uint64_t)},
-      {reinterpret_cast<uintptr_t>(peerPointer(ctx.gatherSignals, peer)), world * sizeof(uint64_t), alignof(uint64_t)},
-      {reinterpret_cast<uintptr_t>(peerPointer(ctx.consumedSignals, peer)), world * sizeof(uint64_t), alignof(uint64_t)},
+      {reinterpret_cast<uintptr_t>(peerPointer(ctx.stageEndSignals, peer)), world * sizeof(uint64_t), alignof(uint64_t)},
+      {reinterpret_cast<uintptr_t>(peerPointer(ctx.headEndSignals, peer)), world * sizeof(uint64_t), alignof(uint64_t)},
+      {reinterpret_cast<uintptr_t>(peerPointer(ctx.tailEndSignals, peer)), world * sizeof(uint64_t), alignof(uint64_t)},
       {reinterpret_cast<uintptr_t>(peerPointer(ctx.varLenSignals, peer)), 2 * world * sizeof(purlin::LRP), alignof(purlin::LRP)},
     };
     std::sort(std::begin(regions), std::end(regions), [](auto a, auto b) { return a.begin < b.begin; });
@@ -133,7 +133,7 @@ void checkWorkspace(const purlin::Context& ctx) {
 __global__ void writeMarker(purlin::Context ctx) {
   const auto start = clock64();
   while (clock64() - start < 10000000ULL) {}
-  ctx.signals[0][0] = 42;
+  ctx.stageEndSignals[0][0] = 42;
 }
 
 void checkLifecycle(cudaStream_t stream, size_t stagingBytes, int world = 2) {
@@ -147,8 +147,8 @@ void checkLifecycle(cudaStream_t stream, size_t stagingBytes, int world = 2) {
   const auto& ctx = moved.context();
   const purlin::WorkspaceMemory workspace{
     .stagingLR = ctx.stagingLR, .stagingTR = ctx.staging,
-    .signals = ctx.signals, .gatherSignals = ctx.gatherSignals,
-    .consumedSignals = ctx.consumedSignals, .varLenSignals = ctx.varLenSignals,
+    .stageEndSignals = ctx.stageEndSignals, .headEndSignals = ctx.headEndSignals,
+    .tailEndSignals = ctx.tailEndSignals, .varLenSignals = ctx.varLenSignals,
   };
   const auto borrowed = purlin::initialize(0, world, workspace, stream, stagingBytes);
   purlin::finalize(borrowed, stream);
@@ -156,7 +156,7 @@ void checkLifecycle(cudaStream_t stream, size_t stagingBytes, int world = 2) {
   require(stats.releases == 0, "Borrowed finalization released the workspace");
   cudaStream_t finalStream;
   CHECK_CUDA(cudaStreamCreateWithFlags(&finalStream, cudaStreamNonBlocking));
-  stats.marker = peerPointer(ctx.signals, 0);
+  stats.marker = peerPointer(ctx.stageEndSignals, 0);
   stats.stream = finalStream;
   writeMarker<<<1, 1, 0, finalStream>>>(ctx);
   CHECK_CUDA(cudaGetLastError());

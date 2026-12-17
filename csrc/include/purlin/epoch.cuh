@@ -27,7 +27,10 @@ namespace purlin {
   template<typename PurlinAtom>
   __device__ __forceinline__
   static void markEpoch(const Context& ctx, int cta, int blocks, uint64_t flag) {
-    for (int i = cta + threadIdx.x * blocks; i < static_cast<int>(MAX_NUM_CTAS); i += blocks * PurlinAtom::THREADS) {
+    if (threadIdx.x == 0) ctx.epochs[cta] = flag;
+    // Keep unused slots current for larger launches with contiguous writes.
+    const int tid = cta * PurlinAtom::THREADS + threadIdx.x;
+    for (int i = blocks + tid; i < static_cast<int>(MAX_NUM_CTAS); i += blocks * PurlinAtom::THREADS) {
       ctx.epochs[i] = flag;
     }
   }

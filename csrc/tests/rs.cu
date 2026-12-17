@@ -47,20 +47,16 @@ int main(int argc, char** argv) {
         localElements, seed, runtime.world, runtime.rank, runtime.stream, predictable);
       bench::computeReductionReference(referenceSources.get(), reference.get(),
         localElements, runtime.world, runtime.stream);
-      purlin::dispatchReductionMode(options.reductionMode, [&]<purlin::ReductionMode mode> {
-        purlin::reduceScatter<ARCH, DataType, purlin::ReduceOp::add, mode>(sourceBytes, destinationBytes, localBytes,
+      purlin::reduceScatter<ARCH, DataType, purlin::ReduceOp::add>(sourceBytes, destinationBytes, localBytes,
           runtime.context, runtime.stream);
-      });
 
       const double errorPercentage = bench::maxErrorPercentage(
         bench::matxMismatches(destination.get(), reference.get(), localElements,
           runtime.stream), localElements);
 
       const auto operation = [&] {
-        purlin::dispatchReductionMode(options.reductionMode, [&]<purlin::ReductionMode mode> {
-          purlin::reduceScatter<ARCH, DataType, purlin::ReduceOp::add, mode>(sourceBytes, destinationBytes, localBytes,
-            runtime.context, runtime.stream);
-        });
+        purlin::reduceScatter<ARCH, DataType, purlin::ReduceOp::add>(sourceBytes, destinationBytes, localBytes,
+             runtime.context, runtime.stream);
       };
       const double milliseconds = bench::measureOperation(
         runtime.stream, MPI_COMM_WORLD, options, operation);

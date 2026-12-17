@@ -5,7 +5,6 @@
 #ifndef PURLIN_COLLECTIVES_CUH
 #define PURLIN_COLLECTIVES_CUH
 #include <algorithm>
-#include <cassert>
 #include <stdexcept>
 
 #include "codesign.cuh"
@@ -58,6 +57,28 @@ namespace purlin {
   using enum ReduceOp;
 
   namespace detail {
+    template<DataLayout input>
+    __host__ __forceinline__
+    void launchChunked(size_t shardBytes, const Context& ctx, size_t alignment, const auto& launch) {
+      constexpr size_t MiB = 1024UL * 1024;
+      const size_t shards = input == scattered ? static_cast<size_t>(ctx.world_l) : 1;
+      const size_t capacity = ctx.stagingTRSize / shards;
+      const size_t minChunk = std::max(MIN_CHUNK_SIZE,
+        cuda::round_up(cuda::ceil_div(2 * MiB, shards), MAX_ACCESS_ALIGNMENT));
+      const size_t maxChunk = std::max(MIN_CHUNK_SIZE,
+        cuda::round_down(8 * MiB / shards, MAX_ACCESS_ALIGNMENT));
+
+      // Target four resident rounds or eight reusable slots per staging region.
+      const size_t target = cuda::round_up(cuda::ceil_div(shardBytes, 4), alignment);
+      const size_t chunk = std::clamp(target, minChunk, maxChunk);
+      if (shardBytes > capacity || shardBytes > MAX_CHUNKS * chunk) [[unlikely]] {
+        const size_t slot = std::max(cuda::round_down(capacity / 8, alignment), MIN_CHUNK_SIZE);
+        launch.template operator()<StagingMode::cyclic>(std::min(slot, cuda::round_down(capacity, MAX_ACCESS_ALIGNMENT)));
+      } else {
+        launch.template operator()<StagingMode::resident>(chunk);
+      }
+    }
+
     template<
       int arch,
       ConsumeOp op,
@@ -70,7 +91,7 @@ namespace purlin {
     __host__ __forceinline__
     void launchUniform(const cuda::std::byte* src,
       cuda::std::byte* dst, size_t bytes,
-      const Context& ctx, cudaStream_t stream, size_t minChunk, size_t maxChunk) {
+      const Context& ctx, cudaStream_t stream) {
       const size_t totalBytes = bytes * ctx.world;
       if (totalBytes <= HardwareInfo<arch>::BDP) {
         // latency
@@ -94,9 +115,6 @@ namespace purlin {
         op == reduce ? TR::ATOM_PIPE_STAGES : AUTO>>;
       constexpr int blocks = TR::STAGING_CTAS + TR::CONSUMER_CTAS;
       constexpr size_t alignment = TR::ATOM_STAGE_BYTES * std::max(TR::STAGING_CTAS, TR::CONSUMER_CTAS);
-      assert(MIN_CHUNK_SIZE <= minChunk && minChunk <= maxChunk && maxChunk <= MAX_STAGING_SIZE);
-      assert(minChunk % TR::ALIGNMENT == 0 && maxChunk % TR::ALIGNMENT == 0);
-      const size_t capacity = input == scattered ? ctx.stagingTRSize / ctx.world_l : ctx.stagingTRSize;
       const auto launch = [&]<StagingMode staging>(size_t chunk) {
         using TPolicy = TransformationPolicy<DYNAMIC_CHUNK_SIZE, TR::BDP, staging>;
         using Coll = SNAC<AtomTR, TPolicy, op, input, output, ro>;
@@ -106,15 +124,7 @@ namespace purlin {
           .blocks = cuda::fast_mod_div{blocks}, .stageBlocks = stageBlocks,
           .chunkSize = static_cast<unsigned>(chunk)}, ctx, stream);
       };
-      // Target four resident rounds or eight reusable slots per staging region.
-      const size_t target = cuda::round_up(cuda::ceil_div(bytes, 4), alignment);
-      const size_t chunk = std::clamp(target, minChunk, maxChunk);
-      if (bytes > capacity || bytes > MAX_CHUNKS * chunk) [[unlikely]] {
-        const size_t slot = std::max(cuda::round_down(capacity / 8, alignment), MIN_CHUNK_SIZE);
-        launch.template operator()<StagingMode::cyclic>(std::min(slot, cuda::round_down(capacity, MAX_ACCESS_ALIGNMENT)));
-      } else {
-        launch.template operator()<StagingMode::resident>(chunk);
-      }
+      launchChunked<input>(bytes, ctx, alignment, launch);
     }
   }
 
@@ -123,9 +133,7 @@ namespace purlin {
   void allGather(const cuda::std::byte* __restrict__ const& src,
     cuda::std::byte* __restrict__ const& dst, const size_t& bytes,
     const Context& ctx, cudaStream_t stream) {
-    constexpr size_t MiB = 1024UL * 1024;
-    detail::launchUniform<normalizeArch<arch>(), copy, packed, scattered>(
-      src, dst, bytes, ctx, stream, 2 * MiB, 8 * MiB);
+    detail::launchUniform<normalizeArch<arch>(), copy, packed, scattered>(src, dst, bytes, ctx, stream);
   }
 
   template<int arch>
@@ -144,10 +152,8 @@ namespace purlin {
   __host__ __forceinline__
   void reduceScatter(const cuda::std::byte* __restrict__ const& src, cuda::std::byte* __restrict__ const& dst,
     const size_t& bytes, const Context& ctx, cudaStream_t stream) {
-    constexpr auto nArch = normalizeArch<arch>();
-    using TR = Policy<nArch, Regime::throughput>;
-    detail::launchUniform<nArch, reduce, scattered, packed, Element, ro, MemType::unicast>(
-      src, dst, bytes, ctx, stream, MIN_CHUNK_SIZE, TR::CHUNK_SIZE);
+    detail::launchUniform<normalizeArch<arch>(), reduce, scattered, packed, Element, ro>(
+      src, dst, bytes, ctx, stream);
   }
   template<
     int arch,
@@ -170,15 +176,15 @@ namespace purlin {
   void allReduce(const cuda::std::byte* __restrict__ const& src,
     cuda::std::byte* __restrict__ const& dst,
     const size_t& bytes, const Context& ctx, cudaStream_t stream) {
-    if (bytes == 0 || ctx.world == 1) return;
     constexpr auto nArch = normalizeArch<arch>();
     const int world = ctx.world;
     const size_t shardBytes = bytes / ctx.world_l;
     if (bytes <= HardwareInfo<nArch>::BDP) {
       using LR = Policy<nArch, Regime::latency>;
-      using AtomLR = Atom<700, Configuration<LR::THREADS, LR::ALIGNMENT, UNUSED, UNUSED,
-        LR::UNROLL_FACTOR, LR::WORLD_UNROLL, LR::ALIGNMENT>>;
-      constexpr auto tileBytes = LR::THREADS * sizeof(LRP::RT);
+      using AtomLR = Atom<700, Configuration<128,
+      LR::ALIGNMENT, UNUSED, UNUSED, LR::UNROLL_FACTOR, LR::WORLD_UNROLL, LR::ALIGNMENT>
+      >;
+      constexpr auto tileBytes = AtomLR::THREADS * sizeof(LRP::RT);
       const size_t composedMinBytes = (world == 4 || (nArch == 1000 && world == 8))
         ? 128UL * 1024 : 64UL * 1024;
       if (world >= 4 && bytes >= composedMinBytes && bytes % (world * sizeof(LRP::RT)) == 0 &&
@@ -210,7 +216,6 @@ namespace purlin {
     }
     static_assert(TR::CONSUMER_CTAS % 2 == 0 && TR::STAGING_CTAS % 2 == 0);
     constexpr int blocks = TR::STAGING_CTAS + TR::CONSUMER_CTAS;
-    const size_t capacity = ctx.stagingTRSize / ctx.world_l;
     const auto launch = [&]<MemType memType>() {
       using AtomTR = Atom<nArch, Configuration<TR::THREADS, TR::ALIGNMENT, TR::ATOM_PIPE_STAGES,
         TR::ATOM_ELEMS_PER_THREAD, UNUSED, AUTO, MAX_ACCESS_ALIGNMENT, memType, TR::ATOM_PIPE_STAGES>>;
@@ -229,15 +234,7 @@ namespace purlin {
           .chunkSize = static_cast<unsigned>(chunk)}, ctx, stream);
       };
       constexpr size_t alignment = TR::ATOM_STAGE_BYTES * std::max(stageBlocks, reduceBlocks);
-      const size_t target = cuda::round_up(cuda::ceil_div(shardBytes, 4), alignment);
-      const size_t chunk = std::clamp(target, MIN_CHUNK_SIZE, TR::CHUNK_SIZE);
-      if (shardBytes > capacity || shardBytes > MAX_CHUNKS * chunk) {
-        const size_t slot = std::max(cuda::round_down(capacity / 8, alignment), MIN_CHUNK_SIZE);
-        launchChunks.template operator()<StagingMode::cyclic>(
-          std::min(slot, cuda::round_down(capacity, MAX_ACCESS_ALIGNMENT)));
-      } else {
-        launchChunks.template operator()<StagingMode::resident>(chunk);
-      }
+      detail::launchChunked<scattered>(shardBytes, ctx, alignment, launchChunks);
     };
     if constexpr (mode == ReductionMode::nonDeterministic && multimemReducible<nArch, Element, ro>()) {
       if (ctx.mcStagingTR) {
@@ -252,10 +249,7 @@ namespace purlin {
   __host__ __forceinline__
   void all2all(const cuda::std::byte* __restrict__ const& src,
     cuda::std::byte* __restrict__ const& dst, const size_t& bytes, Context& ctx, cudaStream_t stream) {
-    constexpr auto nArch = normalizeArch<arch>();
-    using TR = Policy<nArch, Regime::throughput>;
-    detail::launchUniform<nArch, copy, scattered, transposed>(
-      src, dst, bytes, ctx, stream, MIN_CHUNK_SIZE, TR::CHUNK_SIZE);
+    detail::launchUniform<normalizeArch<arch>(), copy, scattered, transposed>(src, dst, bytes, ctx, stream);
   }
 
   template<int arch>

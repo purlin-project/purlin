@@ -233,13 +233,6 @@ target_include_directories(testPipeline PRIVATE "${CMAKE_CURRENT_LIST_DIR}/inclu
 target_link_libraries(testPipeline PRIVATE CUDA::cudart CCCL::CCCL)
 target_compile_options(testPipeline PRIVATE --expt-relaxed-constexpr)
 
-add_executable(testPacketCopy tests/packet_copy.cu)
-set_property(TARGET testPacketCopy PROPERTY CUDA_ARCHITECTURES ${ARCH_TAG})
-target_include_directories(testPacketCopy PRIVATE "${CMAKE_CURRENT_LIST_DIR}/include")
-target_link_libraries(testPacketCopy PRIVATE CUDA::cudart CCCL::CCCL)
-target_compile_definitions(testPacketCopy PRIVATE ARCH=${GPU_ARCH})
-target_compile_options(testPacketCopy PRIVATE --expt-relaxed-constexpr)
-
 add_executable(testSetup tests/setup.cu)
 set_property(TARGET testSetup PROPERTY CUDA_ARCHITECTURES ${ARCH_TAG})
 target_include_directories(testSetup PRIVATE "${CMAKE_CURRENT_LIST_DIR}/include")

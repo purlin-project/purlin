@@ -53,8 +53,7 @@ namespace purlin {
       cuda::std::min(MAX_CONSUMER_CTAS,
         BDP / (ATOM_STAGE_BYTES * ATOM_PIPE_STAGES));
     static constexpr int STAGING_CTAS = 16;
-    static constexpr size_t CHUNK_SIZE = 1024UL * 1024UL;
-    static_assert(CHUNK_SIZE >= ATOM_STAGE_BYTES * CONSUMER_CTAS);
+    static_assert(MIN_CHUNK_SIZE >= ATOM_STAGE_BYTES * CONSUMER_CTAS);
   };
 }
 #endif //PURLIN_CODESIGN_CUH

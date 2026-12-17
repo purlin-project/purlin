@@ -321,10 +321,7 @@ namespace purlin {
           if (round >= w.slots) {
             for (int i = threadIdx.x; i < peers; i += Config::THREADS) {
               const int peer = variableShards ? active->peers()[i] : i;
-              if constexpr (seam == Seam::head && !multimem) {
-                waitUntilAtLeast(ctx.gatherSignals[ctx.rank] + peer, flag - w.slots);
-              }
-              waitUntilAtLeast(ctx.consumedSignals[ctx.rank] + peer, flag - w.slots);
+              waitUntilAtLeast(ctx.tailEndSignals[ctx.rank] + peer, flag - w.slots);
             }
             __syncthreads();
           }
@@ -357,10 +354,10 @@ namespace purlin {
         }
         __syncthreads();
         // notify
-        if (threadIdx.x < WARP_SIZE && lastArrival(ctx.putCounter + slot, args.blocks)) {
+        if (threadIdx.x < WARP_SIZE && lastArrival(ctx.stageChunkArrivals + slot, args.blocks)) {
           for (int i = static_cast<int>(cuda::ptx::get_sreg_laneid()); i < peers; i += WARP_SIZE) {
             const int peer = variableShards ? active->peers()[i] : i;
-            signalOne(ctx.signals[peer] + ctx.rank, flag);
+            signalOne(ctx.stageEndSignals[peer] + ctx.rank, flag);
           }
         }
         __syncthreads();
@@ -374,7 +371,7 @@ namespace purlin {
       const size_t extent = variableCopy ? (transposedV ? ctx.vState.maxOutBytes : ctx.vState.maxBytes)
                                          : vExtent<inputLayout, outputLayout>(args, ctx);
       const size_t region = !scattered ? 0 : variable && !cyclic ? ctx.vState.offset : ctx.rank * w.stride;
-      auto* ready = (seam == Seam::tail ? ctx.gatherSignals : ctx.signals)[ctx.rank];
+      auto* ready = (seam == Seam::tail ? ctx.headEndSignals : ctx.stageEndSignals)[ctx.rank];
       auto** sources = reinterpret_cast<Byte**>(args.workspace + consumeTableOffset);
       auto* offsets = variableCopy ? reinterpret_cast<size_t*>(sources + smemTableStride<Byte*>(ctx.world)) : nullptr;
       auto* active = variableCopy ? reinterpret_cast<ActiveSet*>(offsets + smemTableStride<size_t>(ctx.world)) : nullptr;
@@ -440,16 +437,14 @@ namespace purlin {
           const StridedCopyArgs<Byte*, decltype(ctx.world)> dst{.address = args.dst + offset + start, .stride = args.bytes, .n = ctx.world};
           PurlinAtom::copy(dst, src, slice, args.workspace);
         }
-
-        // The head publishes every result. Other consumers only release slots that will be reused.
         if (seam == Seam::head || (cyclic && remaining > w.stride)) {
           __syncthreads();
-          auto* counter = op == ConsumeOp::reduce ? ctx.redCounter : ctx.consumedCounter;
+          auto* counter = seam == Seam::head ? ctx.headChunkArrivals : ctx.tailChunkArrivals;
           if (threadIdx.x < WARP_SIZE && lastArrival(counter + slot, args.blocks)) {
             for (int i = static_cast<int>(cuda::ptx::get_sreg_laneid()); i < peers; i += WARP_SIZE) {
               const int peer = variableCopy ? active->peers()[i] : i;
-              auto* signal = seam == Seam::head ? ctx.gatherSignals[peer] + ctx.rank :
-                localGather ? ctx.consumedSignals[ctx.rank] + peer : ctx.consumedSignals[peer] + ctx.rank;
+              auto* signal = seam == Seam::head ? ctx.headEndSignals[peer] + ctx.rank :
+                localGather ? ctx.tailEndSignals[ctx.rank] + peer : ctx.tailEndSignals[peer] + ctx.rank;
               signalOne(signal, flag);
             }
           }
